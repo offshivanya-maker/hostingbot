@@ -9,13 +9,22 @@ import sys
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Optional
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler, ContextTypes, filters
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
 )
+
+try:
+    import psutil  # type: ignore
+except ImportError:
+    psutil = None
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
@@ -23,6 +32,12 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/data")).resolve()
 PROJECTS_DIR = DATA_DIR / "projects"
 DB_PATH = DATA_DIR / "manager.sqlite3"
 LOG_DIR = DATA_DIR / "logs"
+
+# Alert & monitoring settings (customizable via env vars)
+MEM_ALERT_PERCENT = float(os.environ.get("MEM_ALERT_PERCENT", "85.0"))
+MEM_ALERT_COOLDOWN_SEC = int(os.environ.get("MEM_ALERT_COOLDOWN_SEC", "900"))  # 15 min
+MONITOR_INTERVAL_SEC = int(os.environ.get("MONITOR_INTERVAL_SEC", "30"))
+RAILWAY_CYCLE_DAYS = int(os.environ.get("RAILWAY_CYCLE_DAYS", "30"))
 
 for folder in (DATA_DIR, PROJECTS_DIR, LOG_DIR):
     folder.mkdir(parents=True, exist_ok=True)
@@ -37,7 +52,7 @@ RESTART_DELAY = 5
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger("host-manager")
 
@@ -47,6 +62,9 @@ watchers: dict[str, asyncio.Task] = {}
 restart_counts: dict[str, int] = {}
 stopping: set[str] = set()
 upload_target: dict[int, str] = {}
+monitor_task: asyncio.Task | None = None
+last_mem_alert_ts: float = 0.0
+MANAGER_BOOT_TS: float = time.time()
 
 
 def db():
@@ -56,8 +74,10 @@ def db():
 
 
 def init_db():
+    now = int(time.time())
     with db() as conn:
-        conn.execute("""
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS bots (
                 name TEXT PRIMARY KEY,
                 entrypoint TEXT NOT NULL DEFAULT 'main.py',
@@ -65,22 +85,200 @@ def init_db():
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
-        """)
-        conn.execute("""
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 bot_name TEXT NOT NULL,
                 event TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             )
-        """)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('cycle_start_ts', ?)",
+            (str(now),),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('reminded_day_25', '0')",
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('reminded_day_29', '0')",
+        )
+
+
+def get_meta(key: str, default: str = "") -> str:
+    with db() as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+
+def set_meta(key: str, value: str):
+    with db() as conn:
+        conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES(?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            (key, value),
+        )
+
+
+def get_cycle_info() -> dict:
+    now = int(time.time())
+    start_ts = int(get_meta("cycle_start_ts", str(now)))
+    elapsed_seconds = max(0, now - start_ts)
+    # Day 1 is the day it started; elapsed_days is full days passed
+    elapsed_days = elapsed_seconds // 86400
+    current_day = elapsed_days + 1
+    days_left = max(0, RAILWAY_CYCLE_DAYS - elapsed_days)
+    start_str = time.strftime("%d %b %Y, %I:%M %p", time.localtime(start_ts))
+    return {
+        "start_ts": start_ts,
+        "start_str": start_str,
+        "elapsed_days": elapsed_days,
+        "current_day": current_day,
+        "days_left": days_left,
+    }
+
+
+def format_duration(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if mins:
+        parts.append(f"{mins}m")
+    parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
+def get_system_metrics() -> dict:
+    disk = shutil.disk_usage(DATA_DIR)
+    disk_used_mb = (disk.total - disk.free) / (1024 * 1024)
+    disk_total_mb = disk.total / (1024 * 1024)
+    disk_pct = ((disk.total - disk.free) / disk.total * 100) if disk.total else 0.0
+
+    cpu_pct = None
+    ram_used_mb = None
+    ram_total_mb = None
+    ram_pct = None
+
+    if psutil is not None:
+        cpu_pct = float(psutil.cpu_percent(interval=0.2))
+        vm = psutil.virtual_memory()
+        ram_total_mb = vm.total / (1024 * 1024)
+        ram_used_mb = (vm.total - vm.available) / (1024 * 1024)
+        ram_pct = float(vm.percent)
+    else:
+        # Fallback for Linux environments without psutil
+        try:
+            load1, _, _ = os.getloadavg()
+            cores = os.cpu_count() or 1
+            cpu_pct = min(100.0, round((load1 / cores) * 100, 1))
+        except OSError:
+            pass
+
+        meminfo_path = Path("/proc/meminfo")
+        if meminfo_path.exists():
+            info: dict[str, int] = {}
+            for line in meminfo_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split(":", 1)
+                if len(parts) == 2:
+                    key = parts[0].strip()
+                    val_kb = "".join(ch for ch in parts[1] if ch.isdigit())
+                    if val_kb:
+                        info[key] = int(val_kb)
+            total_kb = info.get("MemTotal", 0)
+            avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+            if total_kb > 0:
+                ram_total_mb = total_kb / 1024
+                ram_used_mb = max(0, total_kb - avail_kb) / 1024
+                ram_pct = (ram_used_mb / ram_total_mb) * 100
+
+    return {
+        "cpu_pct": cpu_pct,
+        "ram_used_mb": ram_used_mb,
+        "ram_total_mb": ram_total_mb,
+        "ram_pct": ram_pct,
+        "disk_used_mb": disk_used_mb,
+        "disk_total_mb": disk_total_mb,
+        "disk_pct": disk_pct,
+    }
+
+
+def build_metrics_text() -> str:
+    m = get_system_metrics()
+    c = get_cycle_info()
+    rows = all_bots()
+    active = sum(1 for _, p in processes.items() if p.returncode is None)
+
+    cpu_line = f"⚡ **CPU:** `{m['cpu_pct']:.1f}%`" if m["cpu_pct"] is not None else "⚡ **CPU:** `N/A (install psutil)`"
+    if m["ram_pct"] is not None and m["ram_used_mb"] is not None and m["ram_total_mb"] is not None:
+        ram_line = (
+            f"🧠 **RAM / Memory:** `{m['ram_used_mb']:.0f} MB / {m['ram_total_mb']:.0f} MB` "
+            f"(`{m['ram_pct']:.1f}%`)"
+        )
+    else:
+        ram_line = "🧠 **RAM / Memory:** `N/A (install psutil)`"
+
+    disk_line = (
+        f"💾 **Disk ({DATA_DIR}):** `{m['disk_used_mb']:.0f} MB / {m['disk_total_mb']:.0f} MB` "
+        f"(`{m['disk_pct']:.1f}%`)"
+    )
+
+    return (
+        "📈 **System & Hosting Metrics**\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"{cpu_line}\n"
+        f"{ram_line}\n"
+        f"{disk_line}\n"
+        f"🤖 **Bots:** `{active}` running / `{len(rows)}` total\n"
+        f"⏱️ **Manager Uptime:** `{format_duration(time.time() - MANAGER_BOOT_TS)}`\n"
+        f"📅 **Start Date:** `{c['start_str']}`\n"
+        f"⏳ **Cycle Progress:** Day `{c['current_day']}` (`{c['elapsed_days']}`d passed, `{c['days_left']}`d left in {RAILWAY_CYCLE_DAYS}d cycle)\n"
+        f"🚨 **Memory Alert Threshold:** `{MEM_ALERT_PERCENT:.0f}%`"
+    )
+
+
+def main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📊 Status & Metrics", callback_data="menu:metrics"),
+                InlineKeyboardButton("🤖 My Bots", callback_data="menu:list"),
+            ],
+            [
+                InlineKeyboardButton("📅 Start Date & Expiry", callback_data="menu:cycle"),
+                InlineKeyboardButton("📖 Help & Commands", callback_data="menu:help"),
+            ],
+            [
+                InlineKeyboardButton("🔄 Reset Cycle Date", callback_data="action:reset_cycle"),
+            ],
+        ]
+    )
 
 
 def event(name: str, message: str):
     with db() as conn:
         conn.execute(
             "INSERT INTO events(bot_name,event,created_at) VALUES(?,?,?)",
-            (name, message[:500], int(time.time()))
+            (name, message[:500], int(time.time())),
         )
 
 
@@ -118,9 +316,11 @@ def project_file(name: str, relative: str) -> Path:
     return result
 
 
-async def reply(update: Update, text: str):
+async def reply(update: Update, text: str, reply_markup=None, parse_mode="Markdown"):
     if update.effective_message:
-        await update.effective_message.reply_text(text)
+        await update.effective_message.reply_text(
+            text, reply_markup=reply_markup, parse_mode=parse_mode
+        )
 
 
 async def admin_only(update: Update) -> bool:
@@ -134,10 +334,9 @@ async def admin_only(update: Update) -> bool:
 
 
 async def notify(app: Application, text: str):
-    # Split below Telegram's message-size ceiling.
     for offset in range(0, len(text), 3500):
         try:
-            await app.bot.send_message(ADMIN_ID, text[offset:offset + 3500])
+            await app.bot.send_message(ADMIN_ID, text[offset : offset + 3500])
         except Exception:
             logger.exception("Could not send Telegram notification")
 
@@ -150,7 +349,7 @@ def append_log(name: str, text: str):
             f.write("\n")
     try:
         if path.stat().st_size > MAX_LOG_BYTES:
-            data = path.read_bytes()[-MAX_LOG_BYTES // 2:]
+            data = path.read_bytes()[-MAX_LOG_BYTES // 2 :]
             path.write_bytes(data)
     except OSError:
         pass
@@ -163,8 +362,12 @@ async def pip_install(name: str, directory: Path):
     venv = directory / ".venv"
     if not venv.exists():
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "venv", str(venv),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+            sys.executable,
+            "-m",
+            "venv",
+            str(venv),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
         )
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
@@ -176,10 +379,14 @@ async def pip_install(name: str, directory: Path):
             return False, out.decode(errors="replace")[-5000:]
     pip = venv / ("Scripts/pip.exe" if os.name == "nt" else "bin/pip")
     proc = await asyncio.create_subprocess_exec(
-        str(pip), "install", "--disable-pip-version-check", "-r", str(req),
+        str(pip),
+        "install",
+        "--disable-pip-version-check",
+        "-r",
+        str(req),
         cwd=str(directory),
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT
+        stderr=asyncio.subprocess.STDOUT,
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=PIP_TIMEOUT)
@@ -238,7 +445,6 @@ async def launch_process(app: Application, name: str, announce=True):
         "PYTHONPATH": str(directory),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
     }
-    # Only the project's own .env is passed to its process.
     env.update(load_env_file(name))
     log_path = LOG_DIR / f"{name}.log"
     log_handle = log_path.open("a", encoding="utf-8", errors="replace")
@@ -246,22 +452,21 @@ async def launch_process(app: Application, name: str, announce=True):
     log_handle.flush()
     try:
         proc = await asyncio.create_subprocess_exec(
-            str(python), "-u", str(script),
+            str(python),
+            "-u",
+            str(script),
             cwd=str(directory),
             env=env,
             stdout=log_handle,
             stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True
+            start_new_session=True,
         )
     except Exception as exc:
         log_handle.close()
         return False, f"Could not start process: {exc}"
-    # Keep a reference to the file handle until process exits.
     processes[name] = proc
     event(name, f"started pid={proc.pid}")
-    watchers[name] = asyncio.create_task(
-        watch_process(app, name, proc, log_handle)
-    )
+    watchers[name] = asyncio.create_task(watch_process(app, name, proc, log_handle))
     if announce:
         await notify(app, f"🟢 '{name}' started (PID {proc.pid}).")
     return True, f"🟢 Started '{name}' (PID {proc.pid})."
@@ -296,9 +501,14 @@ async def watch_process(app: Application, name: str, proc, log_handle):
                 await launch_process(app, name)
         else:
             with db() as conn:
-                conn.execute("UPDATE bots SET desired_state=0, updated_at=? WHERE name=?",
-                             (int(time.time()), name))
-            await notify(app, f"🛑 Auto-restart limit reached for '{name}'. Disabled until manually started.")
+                conn.execute(
+                    "UPDATE bots SET desired_state=0, updated_at=? WHERE name=?",
+                    (int(time.time()), name),
+                )
+            await notify(
+                app,
+                f"🛑 Auto-restart limit reached for '{name}'. Disabled until manually started.",
+            )
 
 
 async def stop_process(name: str, preserve_desired: bool = False):
@@ -306,8 +516,10 @@ async def stop_process(name: str, preserve_desired: bool = False):
     stopping.add(name)
     if not preserve_desired:
         with db() as conn:
-            conn.execute("UPDATE bots SET desired_state=0, updated_at=? WHERE name=?",
-                         (int(time.time()), name))
+            conn.execute(
+                "UPDATE bots SET desired_state=0, updated_at=? WHERE name=?",
+                (int(time.time()), name),
+            )
     if not proc or proc.returncode is not None:
         processes.pop(name, None)
         stopping.discard(name)
@@ -338,34 +550,151 @@ async def stop_process(name: str, preserve_desired: bool = False):
     return f"🛑 '{name}' stopped."
 
 
+async def background_monitor(app: Application):
+    global last_mem_alert_ts
+    while True:
+        try:
+            await asyncio.sleep(MONITOR_INTERVAL_SEC)
+
+            # 1. High Memory Alert
+            metrics = get_system_metrics()
+            ram_pct = metrics.get("ram_pct")
+            now = time.time()
+            if ram_pct is not None and ram_pct >= MEM_ALERT_PERCENT:
+                if now - last_mem_alert_ts >= MEM_ALERT_COOLDOWN_SEC:
+                    last_mem_alert_ts = now
+                    used_mb = metrics.get("ram_used_mb") or 0.0
+                    total_mb = metrics.get("ram_total_mb") or 0.0
+                    await notify(
+                        app,
+                        f"🚨 HIGH MEMORY ALERT!\n"
+                        f"RAM usage {ram_pct:.1f}% tak pahunch gayi hai "
+                        f"({used_mb:.0f} MB / {total_mb:.0f} MB).\n"
+                        f"Threshold: {MEM_ALERT_PERCENT:.0f}%",
+                    )
+
+            # 2. 25th & 29th Day Railway Expiry Reminders
+            cycle = get_cycle_info()
+            elapsed_days = cycle["elapsed_days"]
+            reminded_25 = get_meta("reminded_day_25", "0") == "1"
+            reminded_29 = get_meta("reminded_day_29", "0") == "1"
+
+            if elapsed_days >= 25 and not reminded_25:
+                set_meta("reminded_day_25", "1")
+                await notify(
+                    app,
+                    f"⏰ RAILWAY EXPIRY REMINDER (25th Day)!\n"
+                    f"Start Date: {cycle['start_str']}\n"
+                    f"Aaj {elapsed_days} din poore ho gaye hain (Cycle Day {cycle['current_day']}).\n"
+                    f"Railway expire hone / plan limit aane mein ~{cycle['days_left']} din bache hain. Backup le lo!",
+                )
+
+            if elapsed_days >= 29 and not reminded_29:
+                set_meta("reminded_day_29", "1")
+                await notify(
+                    app,
+                    f"🚨 URGENT RAILWAY EXPIRY ALERT (29th Day)!\n"
+                    f"Start Date: {cycle['start_str']}\n"
+                    f"Aaj {elapsed_days} din ho gaye hain — Railway jaldi expire hone wala hai!\n"
+                    f"Turant backup / migration / renewal kar lein.",
+                )
+
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.exception("Background monitor error")
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
+    if not await admin_only(update):
+        return
+    c = get_cycle_info()
+    rows = all_bots()
+    active = sum(1 for _, p in processes.items() if p.returncode is None)
+    welcome_text = (
+        "🚀 **Welcome to Advanced Bot Hosting Manager!**\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "Apne Python bots ko upload, run, monitor aur manage karein ek hi jagah se.\n\n"
+        f"🤖 **Active Bots:** `{active}` / `{len(rows)}`\n"
+        f"📅 **Started On:** `{c['start_str']}`\n"
+        f"⏳ **Cycle Day:** `{c['current_day']}` (`{c['days_left']}` days left)\n\n"
+        "Neeche diye gaye **buttons** ya `/help` command ka use karein:"
+    )
+    await reply(update, welcome_text, reply_markup=main_menu_keyboard())
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+    help_text = (
+        "📖 **Advanced Hosting Manager — Help Guide**\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "**📦 Project & Upload Commands:**\n"
+        "• `/newbot <name>` — Naya project banaye & upload target set kare\n"
+        "• `/upload <name>` — Existing project select kare\n"
+        "• File bhejein: `.zip`, `.py`, `requirements.txt`, `.env`\n"
+        "• `/entrypoint <name> <file.py>` — Startup file set kare\n"
+        "• `/delete <name>` — Project aur logs permanently delete kare\n\n"
+        "**▶️ Process Control:**\n"
+        "• `/run <name>` — Dependencies install karke bot start kare\n"
+        "• `/stop <name>` — Bot stop kare\n"
+        "• `/restart <name>` — Bot restart kare\n"
+        "• `/logs <name> [lines]` — Live/recent logs dekhein (default 80)\n\n"
+        "**📊 System, Memory & Expiry Tracker:**\n"
+        "• `/list` — Sabhi projects ki list aur status\n"
+        "• `/status` ya `/metrics` — CPU, RAM, Disk, Uptime & Cycle info\n"
+        "• `/resetcycle` — Start date aaj se reset kare (25th & 29th day alert ke liye)\n\n"
+        "💡 *Tip:* Jab RAM `{:.0f}%` se upar jayegi to automatic alert aayega, aur start date ke **25th** aur **29th** din Railway expiry yaad dilaya jayega."
+    ).format(MEM_ALERT_PERCENT)
+    await reply(update, help_text, reply_markup=main_menu_keyboard())
+
+
+async def newbot_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
     if not context.args:
-        await reply(update, "Usage: /newbot <name>"); return
+        await reply(update, "Usage: `/newbot <name>`")
+        return
     name = context.args[0]
     if not valid_name(name):
-        await reply(update, "Invalid name. Use 1-32 letters, numbers, _ or -."); return
+        await reply(update, "Invalid name. Use 1-32 letters, numbers, `_` or `-`.")
+        return
     directory = bot_dir(name)
     directory.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
     with db() as conn:
-        conn.execute("""INSERT INTO bots(name,entrypoint,desired_state,created_at,updated_at)
+        conn.execute(
+            """
+            INSERT INTO bots(name,entrypoint,desired_state,created_at,updated_at)
             VALUES(?, 'main.py', 0, ?, ?)
-            ON CONFLICT(name) DO UPDATE SET updated_at=excluded.updated_at""",
-            (name, now, now))
+            ON CONFLICT(name) DO UPDATE SET updated_at=excluded.updated_at
+            """,
+            (name, now, now),
+        )
     upload_target[ADMIN_ID] = name
-    await reply(update, f"📁 Project '{name}' ready.\nSend a ZIP, .py, requirements.txt or .env file now.\nThen use /run {name}.")
+    await reply(
+        update,
+        f"📁 Project `{name}` ready hai.\n"
+        f"Ab `.zip`, `.py`, `requirements.txt` ya `.env` bhejein.\n"
+        f"Phir `/run {name}` chalayein.",
+    )
 
 
 async def upload_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
+    if not await admin_only(update):
+        return
     if not context.args or not valid_name(context.args[0]):
-        await reply(update, "Usage: /upload <project_name>"); return
+        await reply(update, "Usage: `/upload <project_name>`")
+        return
     name = context.args[0]
     if not get_bot(name):
-        await reply(update, "Project not found. Create it with /newbot <name> first."); return
+        await reply(update, "Project not found. Pehle `/newbot <name>` se banayein.")
+        return
     upload_target[ADMIN_ID] = name
-    await reply(update, f"📤 Send files for '{name}'. Accepted: .zip, .py, requirements.txt, .env.")
+    await reply(
+        update,
+        f"📤 `{name}` ke liye files bhejein. Allowed: `.zip`, `.py`, `requirements.txt`, `.env`.",
+    )
 
 
 def safe_extract_zip(archive: Path, destination: Path):
@@ -380,7 +709,6 @@ def safe_extract_zip(archive: Path, destination: Path):
             p = PurePosixPath(name)
             if p.is_absolute() or any(part in ("..", "") for part in p.parts):
                 raise ValueError("Unsafe ZIP path detected.")
-            # Reject symlinks and special files.
             mode = (info.external_attr >> 16) & 0o170000
             if mode == 0o120000:
                 raise ValueError("ZIP symlinks are not allowed.")
@@ -399,20 +727,26 @@ def safe_extract_zip(archive: Path, destination: Path):
 
 
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
+    if not await admin_only(update):
+        return
     doc = update.effective_message.document
-    if not doc: return
+    if not doc:
+        return
     name = upload_target.get(ADMIN_ID)
     if not name or not get_bot(name):
-        await reply(update, "First use /newbot <name> or /upload <name>."); return
+        await reply(update, "Pehle `/newbot <name>` ya `/upload <name>` use karein.")
+        return
     filename = Path(doc.file_name or "upload.bin").name
     suffix = Path(filename).suffix.lower()
     if filename != ".env" and suffix not in (".zip", ".py", ".txt"):
-        await reply(update, "Only .zip, .py, requirements.txt and .env are accepted."); return
+        await reply(update, "Sirf `.zip`, `.py`, `requirements.txt` aur `.env` allowed hain.")
+        return
     if filename.endswith(".txt") and filename != "requirements.txt":
-        await reply(update, "Only requirements.txt is accepted as a .txt file."); return
+        await reply(update, "`.txt` mein sirf `requirements.txt` allowed hai.")
+        return
     if doc.file_size and doc.file_size > MAX_UPLOAD:
-        await reply(update, "File is too large. Maximum upload size is 20 MB (Telegram cloud Bot API download limit)."); return
+        await reply(update, "File bohot badi hai. Maximum upload limit 20 MB hai.")
+        return
 
     directory = bot_dir(name)
     directory.mkdir(parents=True, exist_ok=True)
@@ -422,15 +756,18 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await tg_file.download_to_drive(custom_path=str(temp))
         if suffix == ".zip":
             count, size = safe_extract_zip(temp, directory)
-            await reply(update, f"✅ ZIP extracted for '{name}'. Entries: {count}; uncompressed: {size // 1024} KB.")
+            await reply(
+                update,
+                f"✅ `{name}` mein ZIP extract ho gayi. Entries: `{count}`; size: `{size // 1024} KB`.",
+            )
         else:
             dest = directory / filename
             shutil.copy2(temp, dest)
             if filename == ".env":
                 os.chmod(dest, 0o600)
-                await reply(update, "🔐 .env saved (contents will not be echoed).")
+                await reply(update, "🔐 `.env` save ho gayi (security ke liye contents hide hain).")
             else:
-                await reply(update, f"💾 Saved {filename} to '{name}'.")
+                await reply(update, f"💾 `{filename}` ko `{name}` mein save kar diya.")
     except (ValueError, zipfile.BadZipFile) as exc:
         await reply(update, f"❌ Upload rejected: {exc}")
     except Exception as exc:
@@ -441,118 +778,163 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def run_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
+    if not await admin_only(update):
+        return
     if not context.args:
-        await reply(update, "Usage: /run <name>"); return
+        await reply(update, "Usage: `/run <name>`")
+        return
     name = context.args[0]
     if not get_bot(name):
-        await reply(update, "Project not found."); return
+        await reply(update, "Project not found.")
+        return
     with db() as conn:
-        conn.execute("UPDATE bots SET desired_state=1, updated_at=? WHERE name=?",
-                     (int(time.time()), name))
+        conn.execute(
+            "UPDATE bots SET desired_state=1, updated_at=? WHERE name=?",
+            (int(time.time()), name),
+        )
     restart_counts[name] = 0
-    ok, message = await launch_process(context.application, name)
-    await reply(update, message)
+    _, message = await launch_process(context.application, name)
+    await reply(update, message, parse_mode=None)
 
 
 async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
+    if not await admin_only(update):
+        return
     if not context.args:
-        await reply(update, "Usage: /stop <name>"); return
-    await reply(update, await stop_process(context.args[0]))
+        await reply(update, "Usage: `/stop <name>`")
+        return
+    await reply(update, await stop_process(context.args[0]), parse_mode=None)
 
 
 async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
+    if not await admin_only(update):
+        return
     if not context.args:
-        await reply(update, "Usage: /restart <name>"); return
+        await reply(update, "Usage: `/restart <name>`")
+        return
     name = context.args[0]
     if not get_bot(name):
-        await reply(update, "Project not found."); return
+        await reply(update, "Project not found.")
+        return
     await stop_process(name)
     with db() as conn:
-        conn.execute("UPDATE bots SET desired_state=1, updated_at=? WHERE name=?",
-                     (int(time.time()), name))
+        conn.execute(
+            "UPDATE bots SET desired_state=1, updated_at=? WHERE name=?",
+            (int(time.time()), name),
+        )
     restart_counts[name] = 0
-    ok, message = await launch_process(context.application, name)
-    await reply(update, message)
+    _, message = await launch_process(context.application, name)
+    await reply(update, message, parse_mode=None)
 
 
 async def logs_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
+    if not await admin_only(update):
+        return
     if not context.args:
-        await reply(update, "Usage: /logs <name> [lines]"); return
+        await reply(update, "Usage: `/logs <name> [lines]`")
+        return
     name = context.args[0]
     if not valid_name(name) or not get_bot(name):
-        await reply(update, "Project not found."); return
+        await reply(update, "Project not found.")
+        return
     lines = 80
     if len(context.args) > 1:
-        try: lines = max(1, min(int(context.args[1]), MAX_LOG_LINES))
-        except ValueError: pass
+        try:
+            lines = max(1, min(int(context.args[1]), MAX_LOG_LINES))
+        except ValueError:
+            pass
     path = LOG_DIR / f"{name}.log"
     if not path.exists():
-        await reply(update, "No logs yet."); return
+        await reply(update, "Abhi koi logs nahi hain.")
+        return
     data = path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
     output = "\n".join(data) or "(empty log)"
     if len(output) > 3500:
         output = output[-3500:]
-    await reply(update, f"📄 Logs: {name} (last {lines} lines)\n\n{output}")
+    await reply(update, f"📄 Logs: {name} (last {lines} lines)\n\n{output}", parse_mode=None)
 
 
 async def entrypoint_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
+    if not await admin_only(update):
+        return
     if len(context.args) != 2:
-        await reply(update, "Usage: /entrypoint <name> <path/to/main.py>"); return
+        await reply(update, "Usage: `/entrypoint <name> <path/to/main.py>`")
+        return
     name, entry = context.args
     if not get_bot(name):
-        await reply(update, "Project not found."); return
+        await reply(update, "Project not found.")
+        return
     try:
         path = project_file(name, entry)
     except ValueError as exc:
-        await reply(update, str(exc)); return
+        await reply(update, str(exc), parse_mode=None)
+        return
     if path.suffix.lower() != ".py" or not path.is_file():
-        await reply(update, "Entrypoint must be an existing .py file inside the project."); return
+        await reply(update, "Entrypoint project ke andar ek existing `.py` file honi chahiye.")
+        return
     with db() as conn:
-        conn.execute("UPDATE bots SET entrypoint=?, updated_at=? WHERE name=?",
-                     (entry, int(time.time()), name))
-    await reply(update, f"✅ Entrypoint set to {entry}.")
+        conn.execute(
+            "UPDATE bots SET entrypoint=?, updated_at=? WHERE name=?",
+            (entry, int(time.time()), name),
+        )
+    await reply(update, f"✅ Entrypoint set to `{entry}`.")
 
 
-async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
+def build_bots_list_text() -> str:
     rows = all_bots()
     if not rows:
-        await reply(update, "No projects saved. Use /newbot <name>."); return
-    lines = []
+        return "📭 Abhi koi project save nahi hai. `/newbot <name>` se banayein."
+    lines = ["🤖 **All Projects**", "━━━━━━━━━━━━━━━━━━━━"]
     for row in rows:
         proc = processes.get(row["name"])
         running = bool(proc and proc.returncode is None)
-        desired = "auto-start enabled" if row["desired_state"] else "manual"
-        lines.append(f"{'🟢' if running else '⚪'} {row['name']} — {'RUNNING' if running else 'STOPPED'} — {desired} — {row['entrypoint']}")
-    await reply(update, "\n".join(lines))
+        desired = "auto-start" if row["desired_state"] else "manual"
+        lines.append(
+            f"{'🟢' if running else '⚪'} `{row['name']}` — "
+            f"**{'RUNNING' if running else 'STOPPED'}** ({desired}) • `{row['entrypoint']}`"
+        )
+    return "\n".join(lines)
+
+
+async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+    await reply(update, build_bots_list_text(), reply_markup=main_menu_keyboard())
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
-    rows = all_bots()
-    active = sum(1 for n, p in processes.items() if p.returncode is None)
-    disk = shutil.disk_usage(DATA_DIR)
-    await reply(update,
-        "📊 Hosting Manager\n"
-        f"Projects: {len(rows)}\nRunning: {active}\n"
-        f"Storage used: {(disk.total-disk.free)//(1024*1024)} MB / {disk.total//(1024*1024)} MB\n"
-        f"Database: {'OK' if DB_PATH.exists() else 'Missing'}\n"
-        f"Data directory: {DATA_DIR}"
+    if not await admin_only(update):
+        return
+    await reply(update, build_metrics_text(), reply_markup=main_menu_keyboard())
+
+
+async def reset_cycle_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+    now = int(time.time())
+    set_meta("cycle_start_ts", str(now))
+    set_meta("reminded_day_25", "0")
+    set_meta("reminded_day_29", "0")
+    c = get_cycle_info()
+    await reply(
+        update,
+        f"🔄 **Cycle Reset Ho Gaya!**\n"
+        f"Nayi Start Date: `{c['start_str']}`\n"
+        f"Ab **25th** aur **29th** din phir se Railway expiry reminder aayega.",
+        reply_markup=main_menu_keyboard(),
     )
 
 
 async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
+    if not await admin_only(update):
+        return
     if not context.args:
-        await reply(update, "Usage: /delete <name>"); return
+        await reply(update, "Usage: `/delete <name>`")
+        return
     name = context.args[0]
     if not get_bot(name):
-        await reply(update, "Project not found."); return
+        await reply(update, "Project not found.")
+        return
     await stop_process(name)
     shutil.rmtree(bot_dir(name), ignore_errors=True)
     (LOG_DIR / f"{name}.log").unlink(missing_ok=True)
@@ -560,31 +942,85 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.execute("DELETE FROM bots WHERE name=?", (name,))
         conn.execute("DELETE FROM events WHERE bot_name=?", (name,))
     upload_target.pop(ADMIN_ID, None)
-    await reply(update, f"🗑️ Project '{name}' and its logs deleted.")
+    await reply(update, f"🗑️ Project `{name}` aur uske logs delete ho gaye.")
 
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
-    await reply(update,
-        "🤖 Advanced Hosting Manager\n\n"
-        "/newbot <name> — create project and select upload target\n"
-        "/upload <name> — select existing project for uploads\n"
-        "Send .zip / .py / requirements.txt / .env\n"
-        "/run <name> — install requirements and start\n"
-        "/stop <name> — stop\n"
-        "/restart <name> — restart\n"
-        "/logs <name> [lines] — view logs\n"
-        "/entrypoint <name> <file.py> — set startup file\n"
-        "/list — all projects\n/status — manager status\n"
-        "/delete <name> — permanently delete project\n\n"
-        "ZIP files are extracted into the selected project's folder."
-    )
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or user.id != ADMIN_ID or not chat or chat.type != ChatType.PRIVATE:
+        await query.answer("⛔ Admin-only private action.", show_alert=True)
+        return
+
+    await query.answer()
+    data = query.data or ""
+
+    if data == "menu:metrics":
+        await query.edit_message_text(
+            build_metrics_text(),
+            reply_markup=main_menu_keyboard(),
+            parse_mode="Markdown",
+        )
+    elif data == "menu:list":
+        await query.edit_message_text(
+            build_bots_list_text(),
+            reply_markup=main_menu_keyboard(),
+            parse_mode="Markdown",
+        )
+    elif data == "menu:cycle":
+        c = get_cycle_info()
+        txt = (
+            "📅 **Start Date & Railway Expiry Tracker**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"• **Start Date:** `{c['start_str']}`\n"
+            f"• **Current Day:** Day `{c['current_day']}` (`{c['elapsed_days']}` din beet chuke)\n"
+            f"• **Remaining (30d cycle):** `{c['days_left']}` din\n"
+            f"• **Reminders:** `25th` aur `29th` din automatic alert"
+        )
+        await query.edit_message_text(
+            txt, reply_markup=main_menu_keyboard(), parse_mode="Markdown"
+        )
+    elif data == "menu:help":
+        txt = (
+            "📖 **Quick Commands**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "• `/newbot <name>` — Create project\n"
+            "• `/upload <name>` — Select target project\n"
+            "• `/run <name>` • `/stop <name>` • `/restart <name>`\n"
+            "• `/logs <name> [lines]` • `/entrypoint <name> <file.py>`\n"
+            "• `/status` • `/metrics` • `/list` • `/delete <name>`"
+        )
+        await query.edit_message_text(
+            txt, reply_markup=main_menu_keyboard(), parse_mode="Markdown"
+        )
+    elif data == "action:reset_cycle":
+        now = int(time.time())
+        set_meta("cycle_start_ts", str(now))
+        set_meta("reminded_day_25", "0")
+        set_meta("reminded_day_29", "0")
+        c = get_cycle_info()
+        await query.edit_message_text(
+            f"🔄 **Cycle Reset Ho Gaya!**\nNayi Start Date: `{c['start_str']}`",
+            reply_markup=main_menu_keyboard(),
+            parse_mode="Markdown",
+        )
 
 
 async def post_init(app: Application):
+    global monitor_task
     init_db()
-    await notify(app, "✅ Hosting Manager is online.")
-    # Restore projects that were marked to run before Railway restarted.
+    c = get_cycle_info()
+    await notify(
+        app,
+        f"✅ Hosting Manager online hai.\n"
+        f"📅 Start Date: {c['start_str']} (Day {c['current_day']}, {c['days_left']}d left)",
+    )
+    monitor_task = asyncio.create_task(background_monitor(app))
+
+    # Restore projects that were marked to run before restart.
     for row in all_bots():
         if row["desired_state"] == 1:
             name = row["name"]
@@ -595,17 +1031,29 @@ async def post_init(app: Application):
 
 
 async def post_shutdown(app: Application):
-    # Stop child processes but preserve desired_state for next deploy recovery.
+    global monitor_task
+    if monitor_task and not monitor_task.done():
+        monitor_task.cancel()
+        try:
+            await monitor_task
+        except asyncio.CancelledError:
+            pass
     for name in list(processes):
         await stop_process(name, preserve_desired=True)
 
 
 def main():
     init_db()
-    app = Application.builder().token(TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
-    app.add_handler(CommandHandler("start", help_command))
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
+    app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("newbot", start_command))
+    app.add_handler(CommandHandler("newbot", newbot_command))
     app.add_handler(CommandHandler("upload", upload_command))
     app.add_handler(CommandHandler("run", run_command))
     app.add_handler(CommandHandler("stop", stop_command))
@@ -614,7 +1062,10 @@ def main():
     app.add_handler(CommandHandler("entrypoint", entrypoint_command))
     app.add_handler(CommandHandler("list", list_command))
     app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("metrics", status_command))
+    app.add_handler(CommandHandler("resetcycle", reset_cycle_command))
     app.add_handler(CommandHandler("delete", delete_command))
+    app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.Document.ALL, document_handler))
     logger.info("Starting Telegram Hosting Manager")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
@@ -622,4 +1073,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
