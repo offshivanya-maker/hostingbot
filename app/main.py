@@ -138,7 +138,6 @@ def get_cycle_info() -> dict:
     now = int(time.time())
     start_ts = int(get_meta("cycle_start_ts", str(now)))
     elapsed_seconds = max(0, now - start_ts)
-    # Day 1 is the day it started; elapsed_days is full days passed
     elapsed_days = elapsed_seconds // 86400
     current_day = elapsed_days + 1
     days_left = max(0, RAILWAY_CYCLE_DAYS - elapsed_days)
@@ -180,13 +179,13 @@ def get_system_metrics() -> dict:
     ram_pct = None
 
     if psutil is not None:
-        cpu_pct = float(psutil.cpu_percent(interval=0.2))
+        # Non-blocking instant CPU read so event loop isn't stalled
+        cpu_pct = float(psutil.cpu_percent(interval=None))
         vm = psutil.virtual_memory()
         ram_total_mb = vm.total / (1024 * 1024)
         ram_used_mb = (vm.total - vm.available) / (1024 * 1024)
         ram_pct = float(vm.percent)
     else:
-        # Fallback for Linux environments without psutil
         try:
             load1, _, _ = os.getloadavg()
             cores = os.cpu_count() or 1
@@ -356,32 +355,25 @@ def append_log(name: str, text: str):
 
 
 async def pip_install(name: str, directory: Path):
+    """Install requirements directly into the main Python environment (shared across bots)."""
     req = directory / "requirements.txt"
     if not req.exists():
-        return True, "No requirements.txt found; skipping dependency installation."
-    venv = directory / ".venv"
-    if not venv.exists():
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "venv",
-            str(venv),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return False, "Virtual environment creation timed out."
-        if proc.returncode != 0:
-            return False, out.decode(errors="replace")[-5000:]
-    pip = venv / ("Scripts/pip.exe" if os.name == "nt" else "bin/pip")
+        return True, "No requirements.txt found; using main environment packages."
+
+    # Remove legacy per-project .venv if present to reclaim disk/memory overhead
+    legacy_venv = directory / ".venv"
+    if legacy_venv.exists():
+        shutil.rmtree(legacy_venv, ignore_errors=True)
+
     proc = await asyncio.create_subprocess_exec(
-        str(pip),
+        sys.executable,
+        "-m",
+        "pip",
         "install",
+        "--no-cache-dir",
         "--disable-pip-version-check",
+        "--upgrade-strategy",
+        "only-if-needed",
         "-r",
         str(req),
         cwd=str(directory),
@@ -395,7 +387,7 @@ async def pip_install(name: str, directory: Path):
         await proc.wait()
         return False, "pip install timed out after 10 minutes."
     output = out.decode(errors="replace")
-    append_log(name, "\n[dependency installation]\n" + output)
+    append_log(name, "\n[main-env dependency installation]\n" + output)
     return proc.returncode == 0, output[-5000:]
 
 
@@ -437,11 +429,11 @@ async def launch_process(app: Application, name: str, announce=True):
         event(name, "dependency installation failed")
         return False, "❌ Dependency installation failed:\n" + pip_output
 
-    python = directory / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     env = {
         "PATH": os.environ.get("PATH", ""),
         "HOME": str(directory),
         "PYTHONUNBUFFERED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPATH": str(directory),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
     }
@@ -452,8 +444,9 @@ async def launch_process(app: Application, name: str, announce=True):
     log_handle.flush()
     try:
         proc = await asyncio.create_subprocess_exec(
-            str(python),
+            sys.executable,
             "-u",
+            "-B",
             str(script),
             cwd=str(directory),
             env=env,
@@ -556,7 +549,6 @@ async def background_monitor(app: Application):
         try:
             await asyncio.sleep(MONITOR_INTERVAL_SEC)
 
-            # 1. High Memory Alert
             metrics = get_system_metrics()
             ram_pct = metrics.get("ram_pct")
             now = time.time()
@@ -573,7 +565,6 @@ async def background_monitor(app: Application):
                         f"Threshold: {MEM_ALERT_PERCENT:.0f}%",
                     )
 
-            # 2. 25th & 29th Day Railway Expiry Reminders
             cycle = get_cycle_info()
             elapsed_days = cycle["elapsed_days"]
             reminded_25 = get_meta("reminded_day_25", "0") == "1"
@@ -636,7 +627,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/entrypoint <name> <file.py>` — Startup file set kare\n"
         "• `/delete <name>` — Project aur logs permanently delete kare\n\n"
         "**▶️ Process Control:**\n"
-        "• `/run <name>` — Dependencies install karke bot start kare\n"
+        "• `/run <name>` — Main env mein dependencies install karke bot start kare\n"
         "• `/stop <name>` — Bot stop kare\n"
         "• `/restart <name>` — Bot restart kare\n"
         "• `/logs <name> [lines]` — Live/recent logs dekhein (default 80)\n\n"
@@ -1020,11 +1011,11 @@ async def post_init(app: Application):
     )
     monitor_task = asyncio.create_task(background_monitor(app))
 
-    # Restore projects that were marked to run before restart.
-    for row in all_bots():
-        if row["desired_state"] == 1:
-            name = row["name"]
-            await notify(app, f"♻️ Recovering '{name}' after manager startup...")
+    # Restore projects that were marked to run before restart concurrently.
+    to_recover = [row["name"] for row in all_bots() if row["desired_state"] == 1]
+    if to_recover:
+        await notify(app, f"♻️ Recovering {len(to_recover)} bot(s) after startup...")
+        for name in to_recover:
             ok, msg = await launch_process(app, name)
             if not ok:
                 await notify(app, f"❌ Recovery failed for '{name}': {msg}")
