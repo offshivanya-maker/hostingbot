@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import logging
 import os
 import re
@@ -9,6 +10,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
+from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType
@@ -25,6 +27,8 @@ try:
     import psutil  # type: ignore
 except ImportError:
     psutil = None
+
+IST = ZoneInfo("Asia/Kolkata")
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
@@ -141,7 +145,8 @@ def get_cycle_info() -> dict:
     elapsed_days = elapsed_seconds // 86400
     current_day = elapsed_days + 1
     days_left = max(0, RAILWAY_CYCLE_DAYS - elapsed_days)
-    start_str = time.strftime("%d %b %Y, %I:%M %p", time.localtime(start_ts))
+    start_dt = datetime.fromtimestamp(start_ts, tz=timezone.utc).astimezone(IST)
+    start_str = start_dt.strftime("%d %b %Y, %I:%M %p IST")
     return {
         "start_ts": start_ts,
         "start_str": start_str,
@@ -167,6 +172,37 @@ def format_duration(seconds: float) -> str:
     return " ".join(parts)
 
 
+def _read_int_file(path: Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw or raw == "max":
+            return None
+        return int(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def _get_cgroup_memory_mb() -> tuple[float | None, float | None]:
+    """Returns (used_mb, limit_mb) for the current Linux container if available."""
+    v2_current = _read_int_file(Path("/sys/fs/cgroup/memory.current"))
+    v2_max = _read_int_file(Path("/sys/fs/cgroup/memory.max"))
+    if v2_current is not None:
+        used_mb = v2_current / (1024 * 1024)
+        if v2_max is not None and 0 < v2_max < (1024**4):
+            return used_mb, v2_max / (1024 * 1024)
+        return used_mb, None
+
+    v1_current = _read_int_file(Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
+    v1_limit = _read_int_file(Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+    if v1_current is not None:
+        used_mb = v1_current / (1024 * 1024)
+        if v1_limit is not None and 0 < v1_limit < (1024**4):
+            return used_mb, v1_limit / (1024 * 1024)
+        return used_mb, None
+
+    return None, None
+
+
 def get_system_metrics() -> dict:
     disk = shutil.disk_usage(DATA_DIR)
     disk_used_mb = (disk.total - disk.free) / (1024 * 1024)
@@ -179,12 +215,7 @@ def get_system_metrics() -> dict:
     ram_pct = None
 
     if psutil is not None:
-        # Non-blocking instant CPU read so event loop isn't stalled
         cpu_pct = float(psutil.cpu_percent(interval=None))
-        vm = psutil.virtual_memory()
-        ram_total_mb = vm.total / (1024 * 1024)
-        ram_used_mb = (vm.total - vm.available) / (1024 * 1024)
-        ram_pct = float(vm.percent)
     else:
         try:
             load1, _, _ = os.getloadavg()
@@ -193,6 +224,12 @@ def get_system_metrics() -> dict:
         except OSError:
             pass
 
+    cg_used_mb, cg_limit_mb = _get_cgroup_memory_mb()
+    if cg_used_mb is not None and cg_limit_mb is not None and cg_limit_mb > 0:
+        ram_used_mb = cg_used_mb
+        ram_total_mb = cg_limit_mb
+        ram_pct = (ram_used_mb / ram_total_mb) * 100
+    else:
         meminfo_path = Path("/proc/meminfo")
         if meminfo_path.exists():
             info: dict[str, int] = {}
@@ -209,6 +246,14 @@ def get_system_metrics() -> dict:
                 ram_total_mb = total_kb / 1024
                 ram_used_mb = max(0, total_kb - avail_kb) / 1024
                 ram_pct = (ram_used_mb / ram_total_mb) * 100
+        elif psutil is not None:
+            vm = psutil.virtual_memory()
+            ram_total_mb = vm.total / (1024 * 1024)
+            ram_used_mb = (vm.total - vm.available) / (1024 * 1024)
+            ram_pct = float(vm.percent)
+
+        if cg_used_mb is not None and ram_used_mb is None:
+            ram_used_mb = cg_used_mb
 
     return {
         "cpu_pct": cpu_pct,
@@ -233,8 +278,10 @@ def build_metrics_text() -> str:
             f"🧠 **RAM / Memory:** `{m['ram_used_mb']:.0f} MB / {m['ram_total_mb']:.0f} MB` "
             f"(`{m['ram_pct']:.1f}%`)"
         )
+    elif m["ram_used_mb"] is not None:
+        ram_line = f"🧠 **RAM / Memory Used:** `{m['ram_used_mb']:.0f} MB`"
     else:
-        ram_line = "🧠 **RAM / Memory:** `N/A (install psutil)`"
+        ram_line = "🧠 **RAM / Memory:** `N/A`"
 
     disk_line = (
         f"💾 **Disk ({DATA_DIR}):** `{m['disk_used_mb']:.0f} MB / {m['disk_total_mb']:.0f} MB` "
@@ -360,7 +407,6 @@ async def pip_install(name: str, directory: Path):
     if not req.exists():
         return True, "No requirements.txt found; using main environment packages."
 
-    # Remove legacy per-project .venv if present to reclaim disk/memory overhead
     legacy_venv = directory / ".venv"
     if legacy_venv.exists():
         shutil.rmtree(legacy_venv, ignore_errors=True)
@@ -625,7 +671,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/upload <name>` — Existing project select kare\n"
         "• File bhejein: `.zip`, `.py`, `requirements.txt`, `.env`\n"
         "• `/entrypoint <name> <file.py>` — Startup file set kare\n"
-        "• `/delete <name>` — Project aur logs permanently delete kare\n\n"
+        "• `/delete <name>` — Project aur logs permanently delete kare\n"
+        "• `/clean` — Sabhi bots stop karke projects, logs aur DB reset kare\n\n"
         "**▶️ Process Control:**\n"
         "• `/run <name>` — Main env mein dependencies install karke bot start kare\n"
         "• `/stop <name>` — Bot stop kare\n"
@@ -916,6 +963,39 @@ async def reset_cycle_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
 
+async def clean_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+
+    for name in list(processes.keys()):
+        await stop_process(name, preserve_desired=False)
+
+    for folder in (PROJECTS_DIR, LOG_DIR):
+        if folder.exists():
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir(parents=True, exist_ok=True)
+
+    for temp_file in DATA_DIR.glob("upload_*"):
+        temp_file.unlink(missing_ok=True)
+
+    with db() as conn:
+        conn.execute("DELETE FROM bots")
+        conn.execute("DELETE FROM events")
+        conn.commit()
+
+    restart_counts.clear()
+    upload_target.pop(ADMIN_ID, None)
+
+    await reply(
+        update,
+        "🧹 **Sab kuch clear ho gaya!**\n"
+        "• Running bots stopped\n"
+        "• `projects/`, `logs/` aur temp uploads saaf\n"
+        "• Bots & events DB reset",
+        reply_markup=main_menu_keyboard(),
+    )
+
+
 async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await admin_only(update):
         return
@@ -982,7 +1062,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• `/upload <name>` — Select target project\n"
             "• `/run <name>` • `/stop <name>` • `/restart <name>`\n"
             "• `/logs <name> [lines]` • `/entrypoint <name> <file.py>`\n"
-            "• `/status` • `/metrics` • `/list` • `/delete <name>`"
+            "• `/status` • `/metrics` • `/list` • `/clean` • `/delete <name>`"
         )
         await query.edit_message_text(
             txt, reply_markup=main_menu_keyboard(), parse_mode="Markdown"
@@ -1011,7 +1091,6 @@ async def post_init(app: Application):
     )
     monitor_task = asyncio.create_task(background_monitor(app))
 
-    # Restore projects that were marked to run before restart concurrently.
     to_recover = [row["name"] for row in all_bots() if row["desired_state"] == 1]
     if to_recover:
         await notify(app, f"♻️ Recovering {len(to_recover)} bot(s) after startup...")
@@ -1055,6 +1134,7 @@ def main():
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("metrics", status_command))
     app.add_handler(CommandHandler("resetcycle", reset_cycle_command))
+    app.add_handler(CommandHandler("clean", clean_command))
     app.add_handler(CommandHandler("delete", delete_command))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.Document.ALL, document_handler))
