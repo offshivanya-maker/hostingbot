@@ -1,14 +1,20 @@
 import asyncio
 from datetime import datetime, timezone
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import logging
 import os
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
+from urllib.parse import unquote, urlparse
 import zipfile
 from pathlib import Path, PurePosixPath
 from zoneinfo import ZoneInfo
@@ -38,6 +44,13 @@ PROJECTS_DIR = DATA_DIR / "projects"
 DB_PATH = DATA_DIR / "manager.sqlite3"
 LOG_DIR = DATA_DIR / "logs"
 
+# Web & Child Bot URL / Proxy settings
+WEB_HOST = os.environ.get("WEB_HOST", "0.0.0.0")
+WEB_PORT = int(os.environ.get("PORT", os.environ.get("WEB_PORT", "8000")))
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://Xenopias.railway.internal").rstrip("/")
+PANEL_TOKEN = os.environ.get("PANEL_TOKEN", "").strip()
+CHILD_PORT_START = int(os.environ.get("CHILD_PORT_START", "18100"))
+
 # Alert & monitoring settings (customizable via env vars)
 MEM_ALERT_PERCENT = float(os.environ.get("MEM_ALERT_PERCENT", "85.0"))
 MEM_ALERT_COOLDOWN_SEC = int(os.environ.get("MEM_ALERT_COOLDOWN_SEC", "900"))  # 15 min
@@ -66,17 +79,21 @@ logger = logging.getLogger("host-manager")
 
 # Runtime-only process registry. Persistent desired_state lives in SQLite.
 processes: dict[str, asyncio.subprocess.Process] = {}
+child_ports: dict[str, int] = {}
 watchers: dict[str, asyncio.Task] = {}
 restart_counts: dict[str, int] = {}
 stopping: set[str] = set()
 upload_target: dict[int, str] = {}
 monitor_task: asyncio.Task | None = None
+web_server: ThreadingHTTPServer | None = None
+MAIN_LOOP: asyncio.AbstractEventLoop | None = None
+MAIN_APP: Application | None = None
 last_mem_alert_ts: float = 0.0
 MANAGER_BOOT_TS: float = time.time()
 
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -352,6 +369,14 @@ def all_bots():
         return conn.execute("SELECT * FROM bots ORDER BY name").fetchall()
 
 
+def recent_events(limit: int = 30):
+    with db() as conn:
+        return conn.execute(
+            "SELECT id, bot_name, event, created_at FROM events ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+
 def valid_name(name: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name))
 
@@ -374,6 +399,36 @@ def project_file(name: str, relative: str) -> Path:
     if base not in result.parents:
         raise ValueError("Path escapes project directory.")
     return result
+
+
+def child_bot_url(name: str) -> str:
+    return f"{PUBLIC_BASE_URL}/proxy/{name}"
+
+
+def allocate_child_port(name: str) -> int:
+    used = {p for k, p in child_ports.items() if k != name}
+    port = CHILD_PORT_START
+    while port < 65000:
+        if port not in used and port != WEB_PORT:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                try:
+                    s.bind(("127.0.0.1", port))
+                    child_ports[name] = port
+                    return port
+                except OSError:
+                    pass
+        port += 1
+    raise RuntimeError("No free local port available for child bot.")
+
+
+def read_log_tail(name: str, lines: int = 80) -> str:
+    if not valid_name(name):
+        return "Invalid project name."
+    path = LOG_DIR / f"{name}.log"
+    if not path.exists():
+        return "(no logs yet)"
+    data = path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+    return "\n".join(data) or "(empty log)"
 
 
 async def reply(update: Update, text: str, reply_markup=None, parse_mode="Markdown"):
@@ -489,6 +544,12 @@ async def launch_process(app: Application, name: str, announce=True):
         event(name, "dependency installation failed")
         return False, "❌ Dependency installation failed:\n" + pip_output
 
+    try:
+        assigned_port = allocate_child_port(name)
+    except RuntimeError as exc:
+        return False, f"❌ Port allocation failed: {exc}"
+
+    bot_proxy_url = child_bot_url(name)
     env = {
         "PATH": os.environ.get("PATH", ""),
         "HOME": str(directory),
@@ -496,11 +557,18 @@ async def launch_process(app: Application, name: str, announce=True):
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPATH": str(directory),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "BOT_NAME": name,
+        "BOT_PORT": str(assigned_port),
+        "PORT": str(assigned_port),
+        "BOT_URL": bot_proxy_url,
+        "WEBHOOK_URL": bot_proxy_url,
     }
     env.update(load_env_file(name))
     log_path = LOG_DIR / f"{name}.log"
     log_handle = log_path.open("a", encoding="utf-8", errors="replace")
-    log_handle.write(f"\n\n===== START {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+    log_handle.write(
+        f"\n\n===== START {time.strftime('%Y-%m-%d %H:%M:%S')} (port={assigned_port}, url={bot_proxy_url}) =====\n"
+    )
     log_handle.flush()
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -518,11 +586,14 @@ async def launch_process(app: Application, name: str, announce=True):
         log_handle.close()
         return False, f"Could not start process: {exc}"
     processes[name] = proc
-    event(name, f"started pid={proc.pid}")
+    event(name, f"started pid={proc.pid} port={assigned_port}")
     watchers[name] = asyncio.create_task(watch_process(app, name, proc, log_handle))
     if announce:
-        await notify(app, f"🟢 '{name}' started (PID {proc.pid}).")
-    return True, f"🟢 Started '{name}' (PID {proc.pid})."
+        await notify(
+            app,
+            f"🟢 '{name}' started (PID {proc.pid}, port {assigned_port}).\n🌐 URL: {bot_proxy_url}",
+        )
+    return True, f"🟢 Started '{name}' (PID {proc.pid}). URL: {bot_proxy_url}"
 
 
 async def watch_process(app: Application, name: str, proc, log_handle):
@@ -601,6 +672,538 @@ async def stop_process(name: str, preserve_desired: bool = False):
     stopping.discard(name)
     event(name, "stopped by admin")
     return f"🛑 '{name}' stopped."
+
+
+async def start_bot_action(name: str) -> tuple[bool, str]:
+    if not MAIN_APP or not valid_name(name) or not get_bot(name):
+        return False, "Project not found."
+    with db() as conn:
+        conn.execute(
+            "UPDATE bots SET desired_state=1, updated_at=? WHERE name=?",
+            (int(time.time()), name),
+        )
+    restart_counts[name] = 0
+    return await launch_process(MAIN_APP, name)
+
+
+async def restart_bot_action(name: str) -> tuple[bool, str]:
+    if not MAIN_APP or not valid_name(name) or not get_bot(name):
+        return False, "Project not found."
+    await stop_process(name)
+    with db() as conn:
+        conn.execute(
+            "UPDATE bots SET desired_state=1, updated_at=? WHERE name=?",
+            (int(time.time()), name),
+        )
+    restart_counts[name] = 0
+    return await launch_process(MAIN_APP, name)
+
+
+def run_coro_sync(coro, timeout: float = 120.0):
+    if MAIN_LOOP is None or MAIN_LOOP.is_closed():
+        raise RuntimeError("Event loop is not ready.")
+    fut = asyncio.run_coroutine_threadsafe(coro, MAIN_LOOP)
+    return fut.result(timeout=timeout)
+
+
+def get_dashboard_snapshot() -> dict:
+    m = get_system_metrics()
+    c = get_cycle_info()
+    bots_list = []
+    for row in all_bots():
+        bname = row["name"]
+        proc = processes.get(bname)
+        running = bool(proc and proc.returncode is None)
+        bots_list.append(
+            {
+                "name": bname,
+                "entrypoint": row["entrypoint"],
+                "desired_state": int(row["desired_state"]),
+                "running": running,
+                "pid": proc.pid if running and proc else None,
+                "port": child_ports.get(bname),
+                "url": child_bot_url(bname),
+            }
+        )
+    ev_list = [
+        {
+            "id": r["id"],
+            "bot_name": r["bot_name"],
+            "event": r["event"],
+            "created_at": datetime.fromtimestamp(r["created_at"], tz=timezone.utc)
+            .astimezone(IST)
+            .strftime("%d %b %I:%M:%S %p"),
+        }
+        for r in recent_events(30)
+    ]
+    return {
+        "metrics": m,
+        "cycle": c,
+        "uptime": format_duration(time.time() - MANAGER_BOOT_TS),
+        "public_base_url": PUBLIC_BASE_URL,
+        "auth_required": bool(PANEL_TOKEN),
+        "bots": bots_list,
+        "events": ev_list,
+    }
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Xenopias Hosting Control Panel</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --card: #121931;
+    --card2: #182242;
+    --text: #eef2ff;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --red: #ef4444;
+    --amber: #f59e0b;
+    --border: #25325c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 20px;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  .header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 12px; margin-bottom: 20px;
+  }
+  .title { font-size: 1.4rem; font-weight: 700; }
+  .sub { color: var(--muted); font-size: 0.88rem; }
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px; margin-bottom: 20px;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px;
+  }
+  .kpi-label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: .04em; }
+  .kpi-val { font-size: 1.35rem; font-weight: 700; margin-top: 6px; }
+  .kpi-sub { color: var(--muted); font-size: 0.82rem; margin-top: 4px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); font-size: 0.88rem; }
+  th { color: var(--muted); font-weight: 600; }
+  .badge {
+    display: inline-block; padding: 3px 9px; border-radius: 999px;
+    font-size: 0.75rem; font-weight: 600;
+  }
+  .on { background: rgba(34,197,94,.16); color: #4ade80; }
+  .off { background: rgba(148,163,184,.16); color: #cbd5e1; }
+  button {
+    background: var(--card2); color: var(--text); border: 1px solid var(--border);
+    padding: 6px 10px; border-radius: 8px; cursor: pointer; font-size: 0.8rem; margin-right: 4px;
+  }
+  button:hover { border-color: var(--accent); }
+  button.run { border-color: rgba(34,197,94,.5); color: #86efac; }
+  button.stop { border-color: rgba(239,68,68,.5); color: #fca5a5; }
+  pre {
+    background: #070b16; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; max-height: 300px; overflow: auto; font-size: 0.8rem; color: #cbd5e1;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .row-2 { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; margin-top: 16px; }
+  @media (max-width: 860px) { .row-2 { grid-template-columns: 1fr; } }
+  a { color: var(--accent); text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div>
+      <div class="title">Xenopias Hosting Control Panel</div>
+      <div class="sub" id="cycleInfo">Loading...</div>
+    </div>
+    <div>
+      <button onclick="setTokenPrompt()">🔑 Set Token</button>
+      <button onclick="refreshAll()">🔄 Refresh</button>
+    </div>
+  </div>
+
+  <div class="grid" id="kpis"></div>
+
+  <div class="card">
+    <div style="font-weight:700;font-size:1rem;">Hosted Bots & Proxy URLs</div>
+    <div class="sub">Har bot ko <code>BOT_URL</code> aur <code>BOT_PORT</code> milta hai. Proxy path: <code>/proxy/&lt;bot_name&gt;/</code></div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Bot</th>
+            <th>Status</th>
+            <th>Entrypoint</th>
+            <th>Port</th>
+            <th>Child Bot URL</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="botsBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="row-2">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div style="font-weight:700;">Live Logs: <span id="logBotName">-</span></div>
+        <button onclick="refreshLogs()">Reload Logs</button>
+      </div>
+      <pre id="logBox">Select a bot to view logs...</pre>
+    </div>
+    <div class="card">
+      <div style="font-weight:700;">Recent Events</div>
+      <div id="eventsBox" style="margin-top:8px;max-height:300px;overflow:auto;"></div>
+    </div>
+  </div>
+</div>
+<script>
+let selectedBot = null;
+
+function getToken() {
+  return localStorage.getItem("panel_token") || "";
+}
+function setTokenPrompt() {
+  const cur = getToken();
+  const val = prompt("Enter PANEL_TOKEN (leave blank to clear):", cur);
+  if (val !== null) {
+    localStorage.setItem("panel_token", val.trim());
+    refreshAll();
+  }
+}
+function headers() {
+  const h = {"Content-Type": "application/json"};
+  const t = getToken();
+  if (t) h["Authorization"] = "Bearer " + t;
+  return h;
+}
+
+async function refreshAll() {
+  const res = await fetch("/api/status", {headers: headers()});
+  if (res.status === 401) {
+    document.getElementById("cycleInfo").textContent = "Unauthorized — Click 'Set Token' to authenticate.";
+    return;
+  }
+  const data = await res.json();
+  const m = data.metrics;
+  const c = data.cycle;
+  document.getElementById("cycleInfo").textContent =
+    `Started: ${c.start_str} | Day ${c.current_day} (${c.days_left}d left) | Uptime: ${data.uptime}`;
+
+  const cpu = m.cpu_pct !== null ? m.cpu_pct.toFixed(1) + "%" : "N/A";
+  const ram = m.ram_pct !== null
+    ? `${m.ram_used_mb.toFixed(0)} / ${m.ram_total_mb.toFixed(0)} MB (${m.ram_pct.toFixed(1)}%)`
+    : (m.ram_used_mb !== null ? m.ram_used_mb.toFixed(0) + " MB" : "N/A");
+  const disk = `${m.disk_used_mb.toFixed(0)} / ${m.disk_total_mb.toFixed(0)} MB (${m.disk_pct.toFixed(1)}%)`;
+  const runningCount = data.bots.filter(b => b.running).length;
+
+  document.getElementById("kpis").innerHTML = `
+    <div class="card"><div class="kpi-label">CPU Usage</div><div class="kpi-val">${cpu}</div><div class="kpi-sub">Host Container</div></div>
+    <div class="card"><div class="kpi-label">Memory / RAM</div><div class="kpi-val">${m.ram_pct !== null ? m.ram_pct.toFixed(1) + "%" : "N/A"}</div><div class="kpi-sub">${ram}</div></div>
+    <div class="card"><div class="kpi-label">Disk Storage</div><div class="kpi-val">${m.disk_pct.toFixed(1)}%</div><div class="kpi-sub">${disk}</div></div>
+    <div class="card"><div class="kpi-label">Running Bots</div><div class="kpi-val">${runningCount} / ${data.bots.length}</div><div class="kpi-sub">Auto-recovery enabled</div></div>
+  `;
+
+  const tbody = document.getElementById("botsBody");
+  if (!data.bots.length) {
+    tbody.innerHTML = `<tr><td colspan="6" style="color:var(--muted)">No bots created yet. Use /newbot in Telegram.</td></tr>`;
+  } else {
+    if (!selectedBot) selectedBot = data.bots[0].name;
+    tbody.innerHTML = data.bots.map(b => `
+      <tr>
+        <td><b>${b.name}</b></td>
+        <td><span class="badge ${b.running ? "on" : "off"}">${b.running ? "RUNNING" : "STOPPED"}</span></td>
+        <td><code>${b.entrypoint}</code></td>
+        <td>${b.port || "-"}</td>
+        <td><a href="${b.url}" target="_blank">${b.url}</a></td>
+        <td>
+          <button class="run" onclick="botAction('${b.name}','run')">Run</button>
+          <button class="stop" onclick="botAction('${b.name}','stop')">Stop</button>
+          <button onclick="botAction('${b.name}','restart')">Restart</button>
+          <button onclick="viewBotLogs('${b.name}')">Logs</button>
+        </td>
+      </tr>
+    `).join("");
+  }
+
+  document.getElementById("eventsBox").innerHTML = data.events.map(e =>
+    `<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:0.82rem;">
+      <b>${e.bot_name}</b>: ${e.event} <span style="color:var(--muted)">(${e.created_at})</span>
+    </div>`
+  ).join("") || `<div style="color:var(--muted)">No events yet.</div>`;
+
+  if (selectedBot) refreshLogs();
+}
+
+async function botAction(name, action) {
+  const res = await fetch(`/api/bots/${encodeURIComponent(name)}/${action}`, {
+    method: "POST",
+    headers: headers()
+  });
+  const out = await res.json();
+  alert(out.message || (out.ok ? "Done" : "Failed"));
+  refreshAll();
+}
+
+function viewBotLogs(name) {
+  selectedBot = name;
+  refreshLogs();
+}
+
+async function refreshLogs() {
+  if (!selectedBot) return;
+  document.getElementById("logBotName").textContent = selectedBot;
+  const res = await fetch(`/api/bots/${encodeURIComponent(selectedBot)}/logs?lines=100`, {
+    headers: headers()
+  });
+  if (!res.ok) return;
+  const out = await res.json();
+  document.getElementById("logBox").textContent = out.logs || "(empty)";
+}
+
+refreshAll();
+setInterval(refreshAll, 10000);
+</script>
+</body>
+</html>
+"""
+
+
+def _web_authorized(req_headers, query_token: str) -> bool:
+    if not PANEL_TOKEN:
+        return True
+    auth = req_headers.get("Authorization", "")
+    if auth.startswith("Bearer ") and auth[7:].strip() == PANEL_TOKEN:
+        return True
+    if req_headers.get("X-Panel-Token", "").strip() == PANEL_TOKEN:
+        return True
+    if query_token and query_token.strip() == PANEL_TOKEN:
+        return True
+    cookie_hdr = req_headers.get("Cookie", "")
+    if cookie_hdr:
+        c = cookies.SimpleCookie()
+        try:
+            c.load(cookie_hdr)
+            if "panel_token" in c and c["panel_token"].value == PANEL_TOKEN:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+class ManagerWebHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        logger.debug("Web: " + format, *args)
+
+    def _send_json(self, code: int, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, code: int, html: str, set_token: str | None = None):
+        body = html.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if set_token:
+            self.send_header("Set-Cookie", f"panel_token={set_token}; Path=/; HttpOnly; SameSite=Lax")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _proxy_to_child(self, bot_name: str, sub_path: str, raw_query: str):
+        if not valid_name(bot_name) or not get_bot(bot_name):
+            self._send_json(404, {"ok": False, "error": f"Bot '{bot_name}' not found."})
+            return
+        proc = processes.get(bot_name)
+        port = child_ports.get(bot_name)
+        if not proc or proc.returncode is not None or not port:
+            self._send_json(503, {"ok": False, "error": f"Bot '{bot_name}' is not running."})
+            return
+
+        target_path = "/" + sub_path.lstrip("/")
+        if raw_query:
+            target_path += "?" + raw_query
+
+        content_len = int(self.headers.get("Content-Length", "0") or "0")
+        req_body = self.rfile.read(content_len) if content_len > 0 else b""
+
+        hop_by_hop = {
+            "host",
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailers",
+            "transfer-encoding",
+            "upgrade",
+            "content-length",
+        }
+        req_lines = [f"{self.command} {target_path} HTTP/1.1", f"Host: 127.0.0.1:{port}"]
+        for k, v in self.headers.items():
+            if k.lower() not in hop_by_hop:
+                req_lines.append(f"{k}: {v}")
+        req_lines.append(f"Content-Length: {len(req_body)}")
+        req_lines.append("Connection: close")
+        raw_request = ("\r\n".join(req_lines) + "\r\n\r\n").encode("latin-1", errors="replace") + req_body
+
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=15) as sock:
+                sock.settimeout(15)
+                sock.sendall(raw_request)
+                chunks = []
+                while True:
+                    data = sock.recv(65536)
+                    if not data:
+                        break
+                    chunks.append(data)
+        except OSError as exc:
+            self._send_json(
+                502,
+                {
+                    "ok": False,
+                    "error": f"Could not reach child bot '{bot_name}' on port {port}: {exc}",
+                },
+            )
+            return
+
+        raw_resp = b"".join(chunks)
+        if b"\r\n\r\n" not in raw_resp:
+            self._send_json(502, {"ok": False, "error": "Malformed response from child bot."})
+            return
+
+        hdr_blob, resp_body = raw_resp.split(b"\r\n\r\n", 1)
+        hdr_lines = hdr_blob.decode("latin-1", errors="replace").split("\r\n")
+        status_line = hdr_lines[0]
+        parts = status_line.split(" ", 2)
+        status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 200
+
+        self.send_response(status_code)
+        for hl in hdr_lines[1:]:
+            if ":" not in hl:
+                continue
+            hk, hv = hl.split(":", 1)
+            if hk.strip().lower() in hop_by_hop:
+                continue
+            self.send_header(hk.strip(), hv.strip())
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(resp_body)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        qs = parsed.query
+
+        # Proxy routes for child bots: /proxy/<bot_name> or /proxy/<bot_name>/...
+        if path == "/proxy" or path.startswith("/proxy/"):
+            rest = path[len("/proxy") :].lstrip("/")
+            if not rest:
+                self._send_json(400, {"ok": False, "error": "Specify /proxy/<bot_name>/"})
+                return
+            seg_parts = rest.split("/", 1)
+            bot_name = seg_parts[0]
+            sub_path = seg_parts[1] if len(seg_parts) > 1 else ""
+            self._proxy_to_child(bot_name, sub_path, qs)
+            return
+
+        query_params = dict(p.split("=", 1) for p in qs.split("&") if "=" in p)
+        q_token = query_params.get("token", "")
+        if not _web_authorized(self.headers, q_token):
+            self._send_json(401, {"ok": False, "error": "Unauthorized"})
+            return
+
+        if path in ("/", "/index.html"):
+            self._send_html(200, DASHBOARD_HTML, set_token=q_token or None)
+            return
+
+        if path == "/api/status":
+            self._send_json(200, get_dashboard_snapshot())
+            return
+
+        m_logs = re.fullmatch(r"/api/bots/([A-Za-z0-9_-]{1,32})/logs", path)
+        if m_logs:
+            bname = m_logs.group(1)
+            lines = 100
+            try:
+                lines = max(1, min(int(query_params.get("lines", "100")), MAX_LOG_LINES))
+            except ValueError:
+                pass
+            self._send_json(200, {"ok": True, "bot": bname, "logs": read_log_tail(bname, lines)})
+            return
+
+        self._send_json(404, {"ok": False, "error": "Not found"})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        qs = parsed.query
+
+        if path == "/proxy" or path.startswith("/proxy/"):
+            rest = path[len("/proxy") :].lstrip("/")
+            seg_parts = rest.split("/", 1)
+            bot_name = seg_parts[0]
+            sub_path = seg_parts[1] if len(seg_parts) > 1 else ""
+            self._proxy_to_child(bot_name, sub_path, qs)
+            return
+
+        if not _web_authorized(self.headers, ""):
+            self._send_json(401, {"ok": False, "error": "Unauthorized"})
+            return
+
+        m_act = re.fullmatch(r"/api/bots/([A-Za-z0-9_-]{1,32})/(run|stop|restart)", path)
+        if m_act:
+            bname, action = m_act.group(1), m_act.group(2)
+            try:
+                if action == "run":
+                    ok, msg = run_coro_sync(start_bot_action(bname), timeout=180.0)
+                elif action == "stop":
+                    msg = run_coro_sync(stop_process(bname, preserve_desired=False), timeout=30.0)
+                    ok = True
+                else:
+                    ok, msg = run_coro_sync(restart_bot_action(bname), timeout=180.0)
+                self._send_json(200, {"ok": ok, "message": msg})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "message": str(exc)})
+            return
+
+        self._send_json(404, {"ok": False, "error": "Not found"})
+
+    def do_PUT(self):
+        self.do_POST()
+
+    def do_DELETE(self):
+        self.do_POST()
+
+    def do_PATCH(self):
+        self.do_POST()
+
+
+def start_web_server() -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer((WEB_HOST, WEB_PORT), ManagerWebHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, name="web-dashboard", daemon=True)
+    thread.start()
+    logger.info("Web dashboard listening on %s:%s", WEB_HOST, WEB_PORT)
+    return server
 
 
 async def background_monitor(app: Application):
@@ -730,7 +1333,6 @@ def build_export_archives(target_bot: str | None = None) -> tuple[Path, list[tup
         archives.append((zip_path, caption))
         return temp_dir, archives
 
-    # Full export of all hosted bots + logs + manager DB
     all_zip = temp_dir / f"all_bots_data_{ts_tag}.zip"
     total_files = 0
     total_raw = 0
@@ -764,7 +1366,6 @@ def build_export_archives(target_bot: str | None = None) -> tuple[Path, list[tup
         archives.append((all_zip, caption))
         return temp_dir, archives
 
-    # If combined ZIP exceeds Telegram's 50 MB limit, split per bot + manager logs/db
     all_zip.unlink(missing_ok=True)
     meta_zip = temp_dir / f"manager_db_logs_{ts_tag}.zip"
     with zipfile.ZipFile(meta_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -847,8 +1448,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     welcome_text = (
         "🚀 **Welcome to Advanced Bot Hosting Manager!**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "Apne Python bots ko upload, run, monitor aur manage karein ek hi jagah se.\n\n"
+        "Apne Python bots ko upload, run, monitor aur manage karein Telegram aur Web Panel dono se.\n\n"
         f"🤖 **Active Bots:** `{active}` / `{len(rows)}`\n"
+        f"🌐 **Web Panel:** `{PUBLIC_BASE_URL}`\n"
         f"📅 **Started On:** `{c['start_str']}`\n"
         f"⏳ **Cycle Day:** `{c['current_day']}` (`{c['days_left']}` days left)\n\n"
         "Neeche diye gaye **buttons** ya `/help` command ka use karein:"
@@ -870,8 +1472,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/alldata [name]` — Sabhi bots (ya kisi ek bot) ka saara data ZIP mein bheje\n"
         "• `/delete <name>` — Project aur logs permanently delete kare\n"
         "• `/clean` — Sabhi bots stop karke projects, logs aur DB reset kare\n\n"
-        "**▶️ Process Control:**\n"
-        "• `/run <name>` — Main env mein dependencies install karke bot start kare\n"
+        "**▶️ Process Control & URLs:**\n"
+        "• `/run <name>` — Start kare (`BOT_PORT` & `BOT_URL` = `/proxy/<name>`)\n"
         "• `/stop <name>` — Bot stop kare\n"
         "• `/restart <name>` — Bot restart kare\n"
         "• `/logs <name> [lines]` — Live/recent logs dekhein (default 80)\n\n"
@@ -910,8 +1512,8 @@ async def newbot_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply(
         update,
         f"📁 Project `{name}` ready hai.\n"
-        f"Ab `.zip`, `.py`, `requirements.txt` ya `.env` bhejein.\n"
-        f"Phir `/run {name}` chalayein.",
+        f"🌐 Child Bot URL: `{child_bot_url(name)}`\n"
+        f"Ab `.zip`, `.py`, `requirements.txt` ya `.env` bhejein, phir `/run {name}` chalayein.",
     )
 
 
@@ -1022,13 +1624,7 @@ async def run_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_bot(name):
         await reply(update, "Project not found.")
         return
-    with db() as conn:
-        conn.execute(
-            "UPDATE bots SET desired_state=1, updated_at=? WHERE name=?",
-            (int(time.time()), name),
-        )
-    restart_counts[name] = 0
-    _, message = await launch_process(context.application, name)
+    ok, message = await start_bot_action(name)
     await reply(update, message, parse_mode=None)
 
 
@@ -1051,14 +1647,7 @@ async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_bot(name):
         await reply(update, "Project not found.")
         return
-    await stop_process(name)
-    with db() as conn:
-        conn.execute(
-            "UPDATE bots SET desired_state=1, updated_at=? WHERE name=?",
-            (int(time.time()), name),
-        )
-    restart_counts[name] = 0
-    _, message = await launch_process(context.application, name)
+    _, message = await restart_bot_action(name)
     await reply(update, message, parse_mode=None)
 
 
@@ -1078,12 +1667,7 @@ async def logs_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines = max(1, min(int(context.args[1]), MAX_LOG_LINES))
         except ValueError:
             pass
-    path = LOG_DIR / f"{name}.log"
-    if not path.exists():
-        await reply(update, "Abhi koi logs nahi hain.")
-        return
-    data = path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
-    output = "\n".join(data) or "(empty log)"
+    output = read_log_tail(name, lines)
     if len(output) > 3500:
         output = output[-3500:]
     await reply(update, f"📄 Logs: {name} (last {lines} lines)\n\n{output}", parse_mode=None)
@@ -1121,12 +1705,14 @@ def build_bots_list_text() -> str:
         return "📭 Abhi koi project save nahi hai. `/newbot <name>` se banayein."
     lines = ["🤖 **All Projects**", "━━━━━━━━━━━━━━━━━━━━"]
     for row in rows:
-        proc = processes.get(row["name"])
+        bname = row["name"]
+        proc = processes.get(bname)
         running = bool(proc and proc.returncode is None)
         desired = "auto-start" if row["desired_state"] else "manual"
         lines.append(
-            f"{'🟢' if running else '⚪'} `{row['name']}` — "
-            f"**{'RUNNING' if running else 'STOPPED'}** ({desired}) • `{row['entrypoint']}`"
+            f"{'🟢' if running else '⚪'} `{bname}` — "
+            f"**{'RUNNING' if running else 'STOPPED'}** ({desired}) • `{row['entrypoint']}`\n"
+            f"   🌐 `{child_bot_url(bname)}`"
         )
     return "\n".join(lines)
 
@@ -1181,6 +1767,7 @@ async def clean_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.commit()
 
     restart_counts.clear()
+    child_ports.clear()
     upload_target.pop(ADMIN_ID, None)
 
     await reply(
@@ -1204,6 +1791,7 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply(update, "Project not found.")
         return
     await stop_process(name)
+    child_ports.pop(name, None)
     shutil.rmtree(bot_dir(name), ignore_errors=True)
     (LOG_DIR / f"{name}.log").unlink(missing_ok=True)
     with db() as conn:
@@ -1281,12 +1869,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def post_init(app: Application):
-    global monitor_task
+    global monitor_task, web_server, MAIN_LOOP, MAIN_APP
+    MAIN_LOOP = asyncio.get_running_loop()
+    MAIN_APP = app
     init_db()
+    web_server = start_web_server()
+
     c = get_cycle_info()
     await notify(
         app,
         f"✅ Hosting Manager online hai.\n"
+        f"🌐 Web URL: {PUBLIC_BASE_URL} (port {WEB_PORT})\n"
         f"📅 Start Date: {c['start_str']} (Day {c['current_day']}, {c['days_left']}d left)",
     )
     monitor_task = asyncio.create_task(background_monitor(app))
@@ -1301,12 +1894,18 @@ async def post_init(app: Application):
 
 
 async def post_shutdown(app: Application):
-    global monitor_task
+    global monitor_task, web_server
     if monitor_task and not monitor_task.done():
         monitor_task.cancel()
         try:
             await monitor_task
         except asyncio.CancelledError:
+            pass
+    if web_server is not None:
+        try:
+            web_server.shutdown()
+            web_server.server_close()
+        except Exception:
             pass
     for name in list(processes):
         await stop_process(name, preserve_desired=True)
