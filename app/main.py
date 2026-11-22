@@ -7,6 +7,7 @@ import shutil
 import signal
 import sqlite3
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -47,12 +48,15 @@ for folder in (DATA_DIR, PROJECTS_DIR, LOG_DIR):
     folder.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD = 20 * 1024 * 1024
+MAX_TG_SEND_BYTES = 48 * 1024 * 1024  # Safe limit under Telegram's 50 MB bot upload cap
 MAX_ZIP_TOTAL = 120 * 1024 * 1024
 MAX_ZIP_FILES = 1000
 MAX_LOG_BYTES = 2 * 1024 * 1024
 MAX_LOG_LINES = 1000
 PIP_TIMEOUT = 600
 RESTART_DELAY = 5
+
+SKIP_EXPORT_DIRS = {".venv", "venv", "__pycache__", ".git", ".pytest_cache", ".mypy_cache"}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -170,6 +174,15 @@ def format_duration(seconds: float) -> str:
         parts.append(f"{mins}m")
     parts.append(f"{secs}s")
     return " ".join(parts)
+
+
+def format_bytes(num_bytes: int) -> str:
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0 or unit == "GB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024.0
+    return f"{num_bytes} B"
 
 
 def _read_int_file(path: Path) -> int | None:
@@ -311,9 +324,10 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("📅 Start Date & Expiry", callback_data="menu:cycle"),
-                InlineKeyboardButton("📖 Help & Commands", callback_data="menu:help"),
+                InlineKeyboardButton("📦 Export All Data", callback_data="action:alldata"),
             ],
             [
+                InlineKeyboardButton("📖 Help & Commands", callback_data="menu:help"),
                 InlineKeyboardButton("🔄 Reset Cycle Date", callback_data="action:reset_cycle"),
             ],
         ]
@@ -642,6 +656,188 @@ async def background_monitor(app: Application):
             logger.exception("Background monitor error")
 
 
+def _add_dir_to_zip(zf: zipfile.ZipFile, source_dir: Path, arc_prefix: str) -> tuple[int, int]:
+    """Recursively adds a directory to ZipFile while skipping virtualenvs & cache dirs."""
+    file_count = 0
+    raw_bytes = 0
+    if not source_dir.exists():
+        return file_count, raw_bytes
+
+    for root, dirs, files in os.walk(source_dir):
+        dirs[:] = [d for d in dirs if d not in SKIP_EXPORT_DIRS]
+        root_path = Path(root)
+        for fname in files:
+            fpath = root_path / fname
+            if not fpath.is_file() or fpath.is_symlink():
+                continue
+            rel = fpath.relative_to(source_dir).as_posix()
+            arcname = f"{arc_prefix}/{rel}" if arc_prefix else rel
+            try:
+                zf.write(fpath, arcname=arcname)
+                file_count += 1
+                raw_bytes += fpath.stat().st_size
+            except OSError:
+                logger.warning("Skipped unreadable file during export: %s", fpath)
+    return file_count, raw_bytes
+
+
+def _snapshot_manager_db(dest_path: Path) -> bool:
+    """Creates a consistent SQLite backup of manager.sqlite3."""
+    if not DB_PATH.exists():
+        return False
+    try:
+        with sqlite3.connect(DB_PATH) as src, sqlite3.connect(dest_path) as dst:
+            src.backup(dst)
+        return True
+    except sqlite3.Error:
+        logger.exception("SQLite backup failed; falling back to file copy")
+        try:
+            shutil.copy2(DB_PATH, dest_path)
+            return True
+        except OSError:
+            return False
+
+
+def build_export_archives(target_bot: str | None = None) -> tuple[Path, list[tuple[Path, str]]]:
+    """
+    Creates backup ZIP archive(s) inside a temporary directory.
+    Returns (temp_dir_path, [(zip_path, caption), ...]).
+    """
+    temp_dir = Path(tempfile.mkdtemp(prefix="alldata_export_"))
+    ts_tag = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
+    archives: list[tuple[Path, str]] = []
+
+    if target_bot:
+        bdir = bot_dir(target_bot)
+        zip_path = temp_dir / f"{target_bot}_data_{ts_tag}.zip"
+        total_files = 0
+        total_raw = 0
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            fc, rb = _add_dir_to_zip(zf, bdir, f"projects/{target_bot}")
+            total_files += fc
+            total_raw += rb
+            log_file = LOG_DIR / f"{target_bot}.log"
+            if log_file.is_file():
+                zf.write(log_file, arcname=f"logs/{target_bot}.log")
+                total_files += 1
+                total_raw += log_file.stat().st_size
+
+        caption = (
+            f"📦 **{target_bot}** ka complete data backup\n"
+            f"• Files: `{total_files}` | Raw Size: `{format_bytes(total_raw)}`\n"
+            f"• ZIP Size: `{format_bytes(zip_path.stat().st_size)}`"
+        )
+        archives.append((zip_path, caption))
+        return temp_dir, archives
+
+    # Full export of all hosted bots + logs + manager DB
+    all_zip = temp_dir / f"all_bots_data_{ts_tag}.zip"
+    total_files = 0
+    total_raw = 0
+    bot_folders = sorted([p for p in PROJECTS_DIR.iterdir() if p.is_dir()]) if PROJECTS_DIR.exists() else []
+
+    with zipfile.ZipFile(all_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for bfolder in bot_folders:
+            fc, rb = _add_dir_to_zip(zf, bfolder, f"projects/{bfolder.name}")
+            total_files += fc
+            total_raw += rb
+
+        if LOG_DIR.exists():
+            fc, rb = _add_dir_to_zip(zf, LOG_DIR, "logs")
+            total_files += fc
+            total_raw += rb
+
+        db_snap = temp_dir / "manager.sqlite3"
+        if _snapshot_manager_db(db_snap):
+            zf.write(db_snap, arcname="manager.sqlite3")
+            total_files += 1
+            total_raw += db_snap.stat().st_size
+
+    zip_size = all_zip.stat().st_size
+    if zip_size <= MAX_TG_SEND_BYTES:
+        caption = (
+            f"📦 **All Hosted Bots Data Backup**\n"
+            f"• Projects: `{len(bot_folders)}` | Files: `{total_files}`\n"
+            f"• Raw Size: `{format_bytes(total_raw)}` | ZIP Size: `{format_bytes(zip_size)}`\n"
+            f"• Time: `{datetime.now(IST).strftime('%d %b %Y, %I:%M %p IST')}`"
+        )
+        archives.append((all_zip, caption))
+        return temp_dir, archives
+
+    # If combined ZIP exceeds Telegram's 50 MB limit, split per bot + manager logs/db
+    all_zip.unlink(missing_ok=True)
+    meta_zip = temp_dir / f"manager_db_logs_{ts_tag}.zip"
+    with zipfile.ZipFile(meta_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        if LOG_DIR.exists():
+            _add_dir_to_zip(zf, LOG_DIR, "logs")
+        db_snap = temp_dir / "manager.sqlite3"
+        if _snapshot_manager_db(db_snap):
+            zf.write(db_snap, arcname="manager.sqlite3")
+    archives.append((meta_zip, f"🗄️ **Manager DB & Logs** (`{format_bytes(meta_zip.stat().st_size)}`)"))
+
+    for bfolder in bot_folders:
+        bzip = temp_dir / f"{bfolder.name}_{ts_tag}.zip"
+        with zipfile.ZipFile(bzip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            fc, rb = _add_dir_to_zip(zf, bfolder, f"projects/{bfolder.name}")
+        archives.append(
+            (
+                bzip,
+                f"🤖 **{bfolder.name}** (`{fc}` files, `{format_bytes(bzip.stat().st_size)}`)",
+            )
+        )
+
+    return temp_dir, archives
+
+
+async def send_all_data_export(chat_id: int, app: Application, target_bot: str | None = None):
+    status_msg = await app.bot.send_message(
+        chat_id,
+        "⏳ Sabhi bots ka data & logs collect karke ZIP bana raha hoon...",
+    )
+    temp_dir: Path | None = None
+    try:
+        temp_dir, archives = await asyncio.to_thread(build_export_archives, target_bot)
+        for zip_path, caption in archives:
+            fsize = zip_path.stat().st_size
+            if fsize > MAX_TG_SEND_BYTES:
+                await app.bot.send_message(
+                    chat_id,
+                    f"⚠️ `{zip_path.name}` ka size `{format_bytes(fsize)}` hai jo Telegram Bot API ki 50 MB limit se bada hai.",
+                    parse_mode="Markdown",
+                )
+                continue
+            with zip_path.open("rb") as fh:
+                await app.bot.send_document(
+                    chat_id=chat_id,
+                    document=fh,
+                    filename=zip_path.name,
+                    caption=caption,
+                    parse_mode="Markdown",
+                )
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+    except Exception as exc:
+        logger.exception("Export failed")
+        await app.bot.send_message(chat_id, f"❌ Data export failed: {exc}")
+    finally:
+        if temp_dir and temp_dir.exists():
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+async def alldata_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+    target_bot: str | None = None
+    if context.args:
+        target_bot = context.args[0]
+        if not valid_name(target_bot) or not get_bot(target_bot):
+            await reply(update, "Project not found. Usage: `/alldata` ya `/alldata <bot_name>`")
+            return
+    await send_all_data_export(update.effective_chat.id, context.application, target_bot)
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await admin_only(update):
         return
@@ -671,6 +867,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/upload <name>` — Existing project select kare\n"
         "• File bhejein: `.zip`, `.py`, `requirements.txt`, `.env`\n"
         "• `/entrypoint <name> <file.py>` — Startup file set kare\n"
+        "• `/alldata [name]` — Sabhi bots (ya kisi ek bot) ka saara data ZIP mein bheje\n"
         "• `/delete <name>` — Project aur logs permanently delete kare\n"
         "• `/clean` — Sabhi bots stop karke projects, logs aur DB reset kare\n\n"
         "**▶️ Process Control:**\n"
@@ -1062,11 +1259,14 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• `/upload <name>` — Select target project\n"
             "• `/run <name>` • `/stop <name>` • `/restart <name>`\n"
             "• `/logs <name> [lines]` • `/entrypoint <name> <file.py>`\n"
+            "• `/alldata [name]` — Export all bots data ZIP\n"
             "• `/status` • `/metrics` • `/list` • `/clean` • `/delete <name>`"
         )
         await query.edit_message_text(
             txt, reply_markup=main_menu_keyboard(), parse_mode="Markdown"
         )
+    elif data == "action:alldata":
+        await send_all_data_export(chat.id, context.application, None)
     elif data == "action:reset_cycle":
         now = int(time.time())
         set_meta("cycle_start_ts", str(now))
@@ -1130,6 +1330,7 @@ def main():
     app.add_handler(CommandHandler("restart", restart_command))
     app.add_handler(CommandHandler("logs", logs_command))
     app.add_handler(CommandHandler("entrypoint", entrypoint_command))
+    app.add_handler(CommandHandler("alldata", alldata_command))
     app.add_handler(CommandHandler("list", list_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("metrics", status_command))
