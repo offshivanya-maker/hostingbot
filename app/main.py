@@ -776,6 +776,7 @@ LOGIN_HTML = """<!DOCTYPE html>
   input {
     width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #25325c;
     background: #070b16; color: #eef2ff; font-size: 0.95rem; margin-bottom: 12px;
+    box-sizing: border-box;
   }
   button {
     width: 100%; padding: 10px 12px; border-radius: 8px; border: none;
@@ -924,12 +925,11 @@ function headers() {
 }
 
 function logoutPanel() {
-  document.cookie = "panel_token=; Path=/; Max-Age=0; SameSite=Lax";
-  window.location.href = "/";
+  window.location.href = "/logout";
 }
 
 async function refreshAll() {
-  const res = await fetch("/api/status", {headers: headers()});
+  const res = await fetch("/api/status", {headers: headers(), cache: "no-store"});
   if (res.status === 401) {
     window.location.href = "/";
     return;
@@ -988,7 +988,8 @@ async function refreshAll() {
 async function botAction(name, action) {
   const res = await fetch(`/api/bots/${encodeURIComponent(name)}/${action}`, {
     method: "POST",
-    headers: headers()
+    headers: headers(),
+    cache: "no-store"
   });
   const out = await res.json();
   alert(out.message || (out.ok ? "Done" : "Failed"));
@@ -1004,7 +1005,8 @@ async function refreshLogs() {
   if (!selectedBot) return;
   document.getElementById("logBotName").textContent = selectedBot;
   const res = await fetch(`/api/bots/${encodeURIComponent(selectedBot)}/logs?lines=100`, {
-    headers: headers()
+    headers: headers(),
+    cache: "no-store"
   });
   if (!res.ok) return;
   const out = await res.json();
@@ -1060,17 +1062,32 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_html(self, code: int, html: str, set_token: str | None = None):
+    def _send_html(
+        self,
+        code: int,
+        html: str,
+        set_token: str | None = None,
+        clear_cookie: bool = False,
+    ):
         body = html.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
         self.send_header("Content-Length", str(len(body)))
-        if set_token and _token_matches(set_token):
+        if clear_cookie:
+            self.send_header(
+                "Set-Cookie",
+                "panel_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+            )
+        elif set_token and _token_matches(set_token):
             self.send_header(
                 "Set-Cookie",
                 f"panel_token={set_token.strip()}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax",
@@ -1079,10 +1096,22 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _redirect(self, location: str, set_token: str | None = None):
+    def _redirect(
+        self,
+        location: str,
+        set_token: str | None = None,
+        clear_cookie: bool = False,
+    ):
         self.send_response(302)
         self.send_header("Location", location)
-        if set_token and _token_matches(set_token):
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        if clear_cookie:
+            self.send_header(
+                "Set-Cookie",
+                "panel_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+            )
+        elif set_token and _token_matches(set_token):
             self.send_header(
                 "Set-Cookie",
                 f"panel_token={set_token.strip()}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax",
@@ -1189,6 +1218,10 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
             self._proxy_to_child(bot_name, sub_path, qs)
             return
 
+        if path == "/logout":
+            self._redirect("/", clear_cookie=True)
+            return
+
         q_map = parse_qs(qs, keep_blank_values=False)
         q_token = (q_map.get("token") or [""])[0]
 
@@ -1197,7 +1230,7 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
                 self._redirect("/", set_token=q_token)
                 return
             if not _web_authorized(self.headers, ""):
-                self._send_html(200, _render_login_html())
+                self._send_html(200, _render_login_html(), clear_cookie=True)
                 return
             self._send_html(200, DASHBOARD_HTML)
             return
@@ -1245,7 +1278,11 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
             if _token_matches(submitted_token):
                 self._redirect("/", set_token=submitted_token)
             else:
-                self._send_html(401, _render_login_html("Invalid token. Dobara try karein."))
+                self._send_html(
+                    401,
+                    _render_login_html("Invalid token. Dobara try karein."),
+                    clear_cookie=True,
+                )
             return
 
         if not _web_authorized(self.headers, ""):
