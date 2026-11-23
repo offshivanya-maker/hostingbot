@@ -2,10 +2,12 @@ import asyncio
 from datetime import datetime, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -14,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import zipfile
 from pathlib import Path, PurePosixPath
 from zoneinfo import ZoneInfo
@@ -48,7 +50,8 @@ LOG_DIR = DATA_DIR / "logs"
 WEB_HOST = os.environ.get("WEB_HOST", "0.0.0.0")
 WEB_PORT = int(os.environ.get("PORT", os.environ.get("WEB_PORT", "8000")))
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://Xenopias.railway.internal").rstrip("/")
-PANEL_TOKEN = os.environ.get("PANEL_TOKEN", "").strip()
+_ENV_PANEL_TOKEN = os.environ.get("PANEL_TOKEN", "").strip()
+PANEL_TOKEN = _ENV_PANEL_TOKEN if _ENV_PANEL_TOKEN else secrets.token_urlsafe(24)
 CHILD_PORT_START = int(os.environ.get("CHILD_PORT_START", "18100"))
 
 # Alert & monitoring settings (customizable via env vars)
@@ -76,6 +79,11 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger("host-manager")
+
+if not _ENV_PANEL_TOKEN:
+    logger.warning(
+        "PANEL_TOKEN env var was not set; generated a random session token for web panel security."
+    )
 
 # Runtime-only process registry. Persistent desired_state lives in SQLite.
 processes: dict[str, asyncio.subprocess.Process] = {}
@@ -741,11 +749,52 @@ def get_dashboard_snapshot() -> dict:
         "cycle": c,
         "uptime": format_duration(time.time() - MANAGER_BOOT_TS),
         "public_base_url": PUBLIC_BASE_URL,
-        "auth_required": bool(PANEL_TOKEN),
+        "auth_required": True,
         "bots": bots_list,
         "events": ev_list,
     }
 
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Panel Login — Xenopias</title>
+<style>
+  body {
+    margin: 0; font-family: Inter, system-ui, sans-serif;
+    background: #0b1020; color: #eef2ff;
+    display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 16px;
+  }
+  .box {
+    width: 100%; max-width: 380px; background: #121931; border: 1px solid #25325c;
+    border-radius: 14px; padding: 24px;
+  }
+  h2 { margin: 0 0 8px; font-size: 1.25rem; }
+  p { margin: 0 0 16px; color: #94a3b8; font-size: 0.88rem; }
+  input {
+    width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #25325c;
+    background: #070b16; color: #eef2ff; font-size: 0.95rem; margin-bottom: 12px;
+  }
+  button {
+    width: 100%; padding: 10px 12px; border-radius: 8px; border: none;
+    background: #38bdf8; color: #06101f; font-weight: 700; cursor: pointer; font-size: 0.95rem;
+  }
+  .err { color: #f87171; font-size: 0.84rem; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+  <form class="box" method="POST" action="/login">
+    <h2>🔒 Protected Control Panel</h2>
+    <p>Panel access karne ke liye apna <code>PANEL_TOKEN</code> daalein.</p>
+    __ERR_BLOCK__
+    <input type="password" name="token" placeholder="Enter PANEL_TOKEN" required autofocus>
+    <button type="submit">Unlock Panel</button>
+  </form>
+</body>
+</html>
+"""
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -826,7 +875,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="sub" id="cycleInfo">Loading...</div>
     </div>
     <div>
-      <button onclick="setTokenPrompt()">🔑 Set Token</button>
+      <button onclick="logoutPanel()">🚪 Lock</button>
       <button onclick="refreshAll()">🔄 Refresh</button>
     </div>
   </div>
@@ -870,28 +919,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <script>
 let selectedBot = null;
 
-function getToken() {
-  return localStorage.getItem("panel_token") || "";
-}
-function setTokenPrompt() {
-  const cur = getToken();
-  const val = prompt("Enter PANEL_TOKEN (leave blank to clear):", cur);
-  if (val !== null) {
-    localStorage.setItem("panel_token", val.trim());
-    refreshAll();
-  }
-}
 function headers() {
-  const h = {"Content-Type": "application/json"};
-  const t = getToken();
-  if (t) h["Authorization"] = "Bearer " + t;
-  return h;
+  return {"Content-Type": "application/json"};
+}
+
+function logoutPanel() {
+  document.cookie = "panel_token=; Path=/; Max-Age=0; SameSite=Lax";
+  window.location.href = "/";
 }
 
 async function refreshAll() {
   const res = await fetch("/api/status", {headers: headers()});
   if (res.status === 401) {
-    document.getElementById("cycleInfo").textContent = "Unauthorized — Click 'Set Token' to authenticate.";
+    window.location.href = "/";
     return;
   }
   const data = await res.json();
@@ -979,26 +1019,35 @@ setInterval(refreshAll, 10000);
 """
 
 
-def _web_authorized(req_headers, query_token: str) -> bool:
-    if not PANEL_TOKEN:
-        return True
+def _token_matches(candidate: str) -> bool:
+    if not candidate or not PANEL_TOKEN:
+        return False
+    return hmac.compare_digest(candidate.strip(), PANEL_TOKEN)
+
+
+def _web_authorized(req_headers, query_token: str = "") -> bool:
     auth = req_headers.get("Authorization", "")
-    if auth.startswith("Bearer ") and auth[7:].strip() == PANEL_TOKEN:
+    if auth.startswith("Bearer ") and _token_matches(auth[7:]):
         return True
-    if req_headers.get("X-Panel-Token", "").strip() == PANEL_TOKEN:
+    if _token_matches(req_headers.get("X-Panel-Token", "")):
         return True
-    if query_token and query_token.strip() == PANEL_TOKEN:
+    if _token_matches(query_token):
         return True
     cookie_hdr = req_headers.get("Cookie", "")
     if cookie_hdr:
         c = cookies.SimpleCookie()
         try:
             c.load(cookie_hdr)
-            if "panel_token" in c and c["panel_token"].value == PANEL_TOKEN:
+            if "panel_token" in c and _token_matches(c["panel_token"].value):
                 return True
         except Exception:
             pass
     return False
+
+
+def _render_login_html(error_msg: str = "") -> str:
+    err_block = f'<div class="err">{error_msg}</div>' if error_msg else ""
+    return LOGIN_HTML.replace("__ERR_BLOCK__", err_block)
 
 
 class ManagerWebHandler(BaseHTTPRequestHandler):
@@ -1021,11 +1070,26 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        if set_token:
-            self.send_header("Set-Cookie", f"panel_token={set_token}; Path=/; HttpOnly; SameSite=Lax")
+        if set_token and _token_matches(set_token):
+            self.send_header(
+                "Set-Cookie",
+                f"panel_token={set_token.strip()}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax",
+            )
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+
+    def _redirect(self, location: str, set_token: str | None = None):
+        self.send_response(302)
+        self.send_header("Location", location)
+        if set_token and _token_matches(set_token):
+            self.send_header(
+                "Set-Cookie",
+                f"panel_token={set_token.strip()}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax",
+            )
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
 
     def _proxy_to_child(self, bot_name: str, sub_path: str, raw_query: str):
         if not valid_name(bot_name) or not get_bot(bot_name):
@@ -1125,14 +1189,21 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
             self._proxy_to_child(bot_name, sub_path, qs)
             return
 
-        query_params = dict(p.split("=", 1) for p in qs.split("&") if "=" in p)
-        q_token = query_params.get("token", "")
-        if not _web_authorized(self.headers, q_token):
-            self._send_json(401, {"ok": False, "error": "Unauthorized"})
-            return
+        q_map = parse_qs(qs, keep_blank_values=False)
+        q_token = (q_map.get("token") or [""])[0]
 
         if path in ("/", "/index.html"):
-            self._send_html(200, DASHBOARD_HTML, set_token=q_token or None)
+            if _token_matches(q_token):
+                self._redirect("/", set_token=q_token)
+                return
+            if not _web_authorized(self.headers, ""):
+                self._send_html(200, _render_login_html())
+                return
+            self._send_html(200, DASHBOARD_HTML)
+            return
+
+        if not _web_authorized(self.headers, q_token):
+            self._send_json(401, {"ok": False, "error": "Unauthorized"})
             return
 
         if path == "/api/status":
@@ -1144,7 +1215,8 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
             bname = m_logs.group(1)
             lines = 100
             try:
-                lines = max(1, min(int(query_params.get("lines", "100")), MAX_LOG_LINES))
+                raw_lines = (q_map.get("lines") or ["100"])[0]
+                lines = max(1, min(int(raw_lines), MAX_LOG_LINES))
             except ValueError:
                 pass
             self._send_json(200, {"ok": True, "bot": bname, "logs": read_log_tail(bname, lines)})
@@ -1163,6 +1235,17 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
             bot_name = seg_parts[0]
             sub_path = seg_parts[1] if len(seg_parts) > 1 else ""
             self._proxy_to_child(bot_name, sub_path, qs)
+            return
+
+        if path == "/login":
+            content_len = int(self.headers.get("Content-Length", "0") or "0")
+            raw_body = self.rfile.read(min(content_len, 4096)).decode("utf-8", errors="replace")
+            form = parse_qs(raw_body, keep_blank_values=False)
+            submitted_token = (form.get("token") or [""])[0]
+            if _token_matches(submitted_token):
+                self._redirect("/", set_token=submitted_token)
+            else:
+                self._send_html(401, _render_login_html("Invalid token. Dobara try karein."))
             return
 
         if not _web_authorized(self.headers, ""):
