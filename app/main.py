@@ -12,6 +12,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -49,14 +50,18 @@ LOG_DIR = DATA_DIR / "logs"
 # Web & Child Bot URL / Proxy settings
 WEB_HOST = os.environ.get("WEB_HOST", "0.0.0.0")
 WEB_PORT = int(os.environ.get("PORT", os.environ.get("WEB_PORT", "8000")))
-PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://Xenopias.railway.internal").rstrip("/")
+_RAW_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://Xenopias.railway.internal").strip().rstrip("/")
+if _RAW_BASE_URL and not _RAW_BASE_URL.startswith(("http://", "https://")):
+    _RAW_BASE_URL = "https://" + _RAW_BASE_URL
+PUBLIC_BASE_URL = _RAW_BASE_URL
+
 _ENV_PANEL_TOKEN = os.environ.get("PANEL_TOKEN", "").strip()
 PANEL_TOKEN = _ENV_PANEL_TOKEN if _ENV_PANEL_TOKEN else secrets.token_urlsafe(24)
 CHILD_PORT_START = int(os.environ.get("CHILD_PORT_START", "18100"))
 
-# Alert & monitoring settings (customizable via env vars)
+# Alert & monitoring settings
 MEM_ALERT_PERCENT = float(os.environ.get("MEM_ALERT_PERCENT", "85.0"))
-MEM_ALERT_COOLDOWN_SEC = int(os.environ.get("MEM_ALERT_COOLDOWN_SEC", "900"))  # 15 min
+MEM_ALERT_COOLDOWN_SEC = int(os.environ.get("MEM_ALERT_COOLDOWN_SEC", "900"))
 MONITOR_INTERVAL_SEC = int(os.environ.get("MONITOR_INTERVAL_SEC", "30"))
 RAILWAY_CYCLE_DAYS = int(os.environ.get("RAILWAY_CYCLE_DAYS", "30"))
 
@@ -64,11 +69,12 @@ for folder in (DATA_DIR, PROJECTS_DIR, LOG_DIR):
     folder.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD = 20 * 1024 * 1024
-MAX_TG_SEND_BYTES = 48 * 1024 * 1024  # Safe limit under Telegram's 50 MB bot upload cap
+MAX_TG_SEND_BYTES = 48 * 1024 * 1024
 MAX_ZIP_TOTAL = 120 * 1024 * 1024
 MAX_ZIP_FILES = 1000
 MAX_LOG_BYTES = 2 * 1024 * 1024
 MAX_LOG_LINES = 1000
+MAX_EDIT_BYTES = 512 * 1024
 PIP_TIMEOUT = 600
 RESTART_DELAY = 5
 
@@ -85,7 +91,6 @@ if not _ENV_PANEL_TOKEN:
         "PANEL_TOKEN env var was not set; generated a random session token for web panel security."
     )
 
-# Runtime-only process registry. Persistent desired_state lives in SQLite.
 processes: dict[str, asyncio.subprocess.Process] = {}
 child_ports: dict[str, int] = {}
 watchers: dict[str, asyncio.Task] = {}
@@ -142,12 +147,8 @@ def init_db():
             "INSERT OR IGNORE INTO meta(key, value) VALUES('cycle_start_ts', ?)",
             (str(now),),
         )
-        conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('reminded_day_25', '0')",
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('reminded_day_29', '0')",
-        )
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('reminded_day_25', '0')")
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('reminded_day_29', '0')")
 
 
 def get_meta(key: str, default: str = "") -> str:
@@ -221,7 +222,6 @@ def _read_int_file(path: Path) -> int | None:
 
 
 def _get_cgroup_memory_mb() -> tuple[float | None, float | None]:
-    """Returns (used_mb, limit_mb) for the current Linux container if available."""
     v2_current = _read_int_file(Path("/sys/fs/cgroup/memory.current"))
     v2_max = _read_int_file(Path("/sys/fs/cgroup/memory.max"))
     if v2_current is not None:
@@ -341,22 +341,23 @@ def build_metrics_text() -> str:
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
+    rows = [
         [
-            [
-                InlineKeyboardButton("📊 Status & Metrics", callback_data="menu:metrics"),
-                InlineKeyboardButton("🤖 My Bots", callback_data="menu:list"),
-            ],
-            [
-                InlineKeyboardButton("📅 Start Date & Expiry", callback_data="menu:cycle"),
-                InlineKeyboardButton("📦 Export All Data", callback_data="action:alldata"),
-            ],
-            [
-                InlineKeyboardButton("📖 Help & Commands", callback_data="menu:help"),
-                InlineKeyboardButton("🔄 Reset Cycle Date", callback_data="action:reset_cycle"),
-            ],
-        ]
-    )
+            InlineKeyboardButton("📊 Status & Metrics", callback_data="menu:metrics"),
+            InlineKeyboardButton("🤖 My Bots", callback_data="menu:list"),
+        ],
+        [
+            InlineKeyboardButton("📅 Start Date & Expiry", callback_data="menu:cycle"),
+            InlineKeyboardButton("📦 Export All Data", callback_data="action:alldata"),
+        ],
+        [
+            InlineKeyboardButton("📖 Help & Commands", callback_data="menu:help"),
+            InlineKeyboardButton("🔄 Reset Cycle Date", callback_data="action:reset_cycle"),
+        ],
+    ]
+    if PUBLIC_BASE_URL.startswith(("http://", "https://")) and ".railway.internal" not in PUBLIC_BASE_URL:
+        rows.insert(0, [InlineKeyboardButton("🌐 Visit Web Panel", url=PUBLIC_BASE_URL)])
+    return InlineKeyboardMarkup(rows)
 
 
 def event(name: str, message: str):
@@ -400,8 +401,8 @@ def bot_dir(name: str) -> Path:
 
 def project_file(name: str, relative: str) -> Path:
     base = bot_dir(name)
-    rel = PurePosixPath(relative)
-    if rel.is_absolute() or not rel.parts or any(p in ("..", "") for p in rel.parts):
+    rel = PurePosixPath(relative.strip().lstrip("/"))
+    if not rel.parts or any(p in ("..", "") for p in rel.parts):
         raise ValueError("Invalid file path.")
     result = (base / Path(*rel.parts)).resolve()
     if base not in result.parents:
@@ -409,8 +410,57 @@ def project_file(name: str, relative: str) -> Path:
     return result
 
 
+def list_project_files(name: str) -> list[dict]:
+    base = bot_dir(name)
+    if not base.exists():
+        return []
+    items = []
+    for root, dirs, files in os.walk(base):
+        dirs[:] = sorted([d for d in dirs if d not in SKIP_EXPORT_DIRS])
+        root_path = Path(root)
+        for d in dirs:
+            dpath = root_path / d
+            rel = dpath.relative_to(base).as_posix()
+            items.append({"path": rel, "type": "dir", "size": 0, "size_str": "-"})
+        for f in sorted(files):
+            fpath = root_path / f
+            if not fpath.is_file():
+                continue
+            rel = fpath.relative_to(base).as_posix()
+            sz = fpath.stat().st_size
+            items.append({"path": rel, "type": "file", "size": sz, "size_str": format_bytes(sz)})
+    return items
+
+
+def delete_project_item(name: str, relative: str) -> tuple[bool, str]:
+    target = project_file(name, relative)
+    if not target.exists() and not target.is_symlink():
+        return False, f"Not found: {relative}"
+    if target.is_dir() and not target.is_symlink():
+        shutil.rmtree(target)
+        event(name, f"deleted folder {relative}")
+        return True, f"🗑️ Folder deleted: `{relative}`"
+    target.unlink()
+    event(name, f"deleted file {relative}")
+    return True, f"🗑️ File deleted: `{relative}`"
+
+
+def wipe_project_contents(name: str) -> int:
+    base = bot_dir(name)
+    base.mkdir(parents=True, exist_ok=True)
+    removed = 0
+    for item in base.iterdir():
+        if item.is_dir() and not item.is_symlink():
+            shutil.rmtree(item, ignore_errors=True)
+        else:
+            item.unlink(missing_ok=True)
+        removed += 1
+    event(name, f"wiped project folder ({removed} entries)")
+    return removed
+
+
 def child_bot_url(name: str) -> str:
-    return f"{PUBLIC_BASE_URL}/proxy/{name}"
+    return f"{PUBLIC_BASE_URL}/proxy/{name}/"
 
 
 def allocate_child_port(name: str) -> int:
@@ -722,6 +772,7 @@ def get_dashboard_snapshot() -> dict:
         bname = row["name"]
         proc = processes.get(bname)
         running = bool(proc and proc.returncode is None)
+        files = list_project_files(bname)
         bots_list.append(
             {
                 "name": bname,
@@ -731,6 +782,7 @@ def get_dashboard_snapshot() -> dict:
                 "pid": proc.pid if running and proc else None,
                 "port": child_ports.get(bname),
                 "url": child_bot_url(bname),
+                "file_count": sum(1 for x in files if x["type"] == "file"),
             }
         )
     ev_list = [
@@ -764,30 +816,33 @@ LOGIN_HTML = """<!DOCTYPE html>
 <style>
   body {
     margin: 0; font-family: Inter, system-ui, sans-serif;
-    background: #0b1020; color: #eef2ff;
+    background: radial-gradient(circle at top, #162044 0%, #090d1a 70%); color: #eef2ff;
     display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 16px;
   }
   .box {
-    width: 100%; max-width: 380px; background: #121931; border: 1px solid #25325c;
-    border-radius: 14px; padding: 24px;
+    width: 100%; max-width: 390px; background: rgba(18, 25, 49, 0.92);
+    border: 1px solid #2b3a6e; border-radius: 16px; padding: 28px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
   }
-  h2 { margin: 0 0 8px; font-size: 1.25rem; }
-  p { margin: 0 0 16px; color: #94a3b8; font-size: 0.88rem; }
+  h2 { margin: 0 0 8px; font-size: 1.3rem; }
+  p { margin: 0 0 18px; color: #94a3b8; font-size: 0.88rem; }
   input {
-    width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #25325c;
-    background: #070b16; color: #eef2ff; font-size: 0.95rem; margin-bottom: 12px;
-    box-sizing: border-box;
+    width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid #2b3a6e;
+    background: #070b16; color: #eef2ff; font-size: 0.95rem; margin-bottom: 14px;
+    box-sizing: border-box; outline: none;
   }
+  input:focus { border-color: #38bdf8; }
   button {
-    width: 100%; padding: 10px 12px; border-radius: 8px; border: none;
-    background: #38bdf8; color: #06101f; font-weight: 700; cursor: pointer; font-size: 0.95rem;
+    width: 100%; padding: 11px 14px; border-radius: 10px; border: none;
+    background: linear-gradient(135deg, #38bdf8, #6366f1); color: #040914;
+    font-weight: 700; cursor: pointer; font-size: 0.95rem;
   }
   .err { color: #f87171; font-size: 0.84rem; margin-bottom: 10px; }
 </style>
 </head>
 <body>
   <form class="box" method="POST" action="/login">
-    <h2>🔒 Protected Control Panel</h2>
+    <h2>🔒 Xenopias Control Panel</h2>
     <p>Panel access karne ke liye apna <code>PANEL_TOKEN</code> daalein.</p>
     __ERR_BLOCK__
     <input type="password" name="token" placeholder="Enter PANEL_TOKEN" required autofocus>
@@ -805,87 +860,104 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <title>Xenopias Hosting Control Panel</title>
 <style>
   :root {
-    --bg: #0b1020;
-    --card: #121931;
-    --card2: #182242;
-    --text: #eef2ff;
+    --bg: #080c18;
+    --card: #10172c;
+    --card2: #17213e;
+    --text: #f1f5f9;
     --muted: #94a3b8;
     --accent: #38bdf8;
+    --indigo: #818cf8;
     --green: #22c55e;
     --red: #ef4444;
     --amber: #f59e0b;
-    --border: #25325c;
+    --border: #222f58;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
     font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    background: var(--bg);
+    background: radial-gradient(circle at top right, #131e3f 0%, var(--bg) 55%);
     color: var(--text);
     padding: 20px;
   }
-  .wrap { max-width: 1120px; margin: 0 auto; }
+  .wrap { max-width: 1180px; margin: 0 auto; }
   .header {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    gap: 12px; margin-bottom: 20px;
+    gap: 12px; margin-bottom: 20px; padding: 16px 20px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
   }
-  .title { font-size: 1.4rem; font-weight: 700; }
-  .sub { color: var(--muted); font-size: 0.88rem; }
+  .title {
+    font-size: 1.4rem; font-weight: 800;
+    background: linear-gradient(90deg, #38bdf8, #a5b4fc);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .sub { color: var(--muted); font-size: 0.85rem; margin-top: 3px; }
   .grid {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     gap: 14px; margin-bottom: 20px;
   }
   .card {
     background: var(--card); border: 1px solid var(--border);
-    border-radius: 12px; padding: 16px;
+    border-radius: 14px; padding: 16px; margin-bottom: 16px;
   }
-  .kpi-label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: .04em; }
-  .kpi-val { font-size: 1.35rem; font-weight: 700; margin-top: 6px; }
+  .kpi-label { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: .05em; }
+  .kpi-val { font-size: 1.4rem; font-weight: 800; margin-top: 6px; }
   .kpi-sub { color: var(--muted); font-size: 0.82rem; margin-top: 4px; }
   table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); font-size: 0.88rem; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); font-size: 0.86rem; }
   th { color: var(--muted); font-weight: 600; }
   .badge {
-    display: inline-block; padding: 3px 9px; border-radius: 999px;
-    font-size: 0.75rem; font-weight: 600;
+    display: inline-block; padding: 3px 10px; border-radius: 999px;
+    font-size: 0.74rem; font-weight: 700;
   }
-  .on { background: rgba(34,197,94,.16); color: #4ade80; }
-  .off { background: rgba(148,163,184,.16); color: #cbd5e1; }
-  button {
+  .on { background: rgba(34,197,94,.16); color: #4ade80; border: 1px solid rgba(34,197,94,.3); }
+  .off { background: rgba(148,163,184,.14); color: #cbd5e1; border: 1px solid rgba(148,163,184,.25); }
+  button, .btn-link {
+    display: inline-flex; align-items: center; gap: 5px;
     background: var(--card2); color: var(--text); border: 1px solid var(--border);
-    padding: 6px 10px; border-radius: 8px; cursor: pointer; font-size: 0.8rem; margin-right: 4px;
+    padding: 6px 11px; border-radius: 8px; cursor: pointer; font-size: 0.8rem;
+    margin-right: 4px; margin-bottom: 3px; text-decoration: none; font-weight: 500;
   }
-  button:hover { border-color: var(--accent); }
+  button:hover, .btn-link:hover { border-color: var(--accent); color: #fff; }
   button.run { border-color: rgba(34,197,94,.5); color: #86efac; }
   button.stop { border-color: rgba(239,68,68,.5); color: #fca5a5; }
+  button.warn { border-color: rgba(245,158,11,.5); color: #fcd34d; }
+  .btn-visit { border-color: rgba(56,189,248,.55); color: #7dd3fc; background: rgba(56,189,248,.08); }
   pre {
-    background: #070b16; border: 1px solid var(--border); border-radius: 10px;
+    background: #060913; border: 1px solid var(--border); border-radius: 10px;
     padding: 12px; max-height: 300px; overflow: auto; font-size: 0.8rem; color: #cbd5e1;
     white-space: pre-wrap; word-break: break-word;
   }
-  .row-2 { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; margin-top: 16px; }
-  @media (max-width: 860px) { .row-2 { grid-template-columns: 1fr; } }
-  a { color: var(--accent); text-decoration: none; }
+  textarea, input[type="text"] {
+    width: 100%; background: #060913; color: #e2e8f0; border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.83rem; outline: none;
+  }
+  textarea:focus, input[type="text"]:focus { border-color: var(--accent); }
+  .row-2 { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .row-2 { grid-template-columns: 1fr; } }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="header">
     <div>
-      <div class="title">Xenopias Hosting Control Panel</div>
+      <div class="title">⚡ Xenopias Hosting Control Panel</div>
       <div class="sub" id="cycleInfo">Loading...</div>
     </div>
     <div>
-      <button onclick="logoutPanel()">🚪 Lock</button>
+      <a id="visitPanelLink" class="btn-link btn-visit" href="#" target="_blank">🌐 Visit Base URL</a>
       <button onclick="refreshAll()">🔄 Refresh</button>
+      <button onclick="logoutPanel()">🚪 Lock</button>
     </div>
   </div>
 
   <div class="grid" id="kpis"></div>
 
   <div class="card">
-    <div style="font-weight:700;font-size:1rem;">Hosted Bots & Proxy URLs</div>
-    <div class="sub">Har bot ko <code>BOT_URL</code> aur <code>BOT_PORT</code> milta hai. Proxy path: <code>/proxy/&lt;bot_name&gt;/</code></div>
+    <div style="font-weight:700;font-size:1.05rem;">🤖 Hosted Bots & Live Visit Links</div>
+    <div class="sub">Har bot ko <code>BOT_URL</code> aur <code>BOT_PORT</code> milta hai. Kisi bhi bot ko open karne ke liye <b>Visit</b> dabayein.</div>
     <div style="overflow-x:auto;">
       <table>
         <thead>
@@ -893,8 +965,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <th>Bot</th>
             <th>Status</th>
             <th>Entrypoint</th>
-            <th>Port</th>
-            <th>Child Bot URL</th>
+            <th>Files</th>
+            <th>Visit Link</th>
             <th>Actions</th>
           </tr>
         </thead>
@@ -903,16 +975,53 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="card">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+      <div>
+        <div style="font-weight:700;font-size:1.05rem;">🗂️ Terminal File Manager & Replacer: <span id="fmBotName" style="color:var(--accent)">-</span></div>
+        <div class="sub">Files delete, upload/replace, edit ya poora folder wipe karein.</div>
+      </div>
+      <div class="toolbar" style="margin:0;">
+        <input type="file" id="fileUploadInput" style="display:none" onchange="uploadSelectedFile()">
+        <button class="run" onclick="document.getElementById('fileUploadInput').click()">⬆️ Upload / Replace File</button>
+        <button class="warn" onclick="wipeSelectedBot()">🧹 Wipe All Files</button>
+        <button onclick="refreshFiles()">🔄 Reload Files</button>
+      </div>
+    </div>
+
+    <div class="row-2" style="margin-top:12px;">
+      <div style="overflow-x:auto;max-height:360px;overflow-y:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Path</th>
+              <th>Size</th>
+              <th>File Actions</th>
+            </tr>
+          </thead>
+          <tbody id="filesBody"></tbody>
+        </table>
+      </div>
+      <div>
+        <div style="display:flex;gap:8px;margin-bottom:8px;">
+          <input type="text" id="editorPath" placeholder="e.g. main.py or requirements.txt">
+          <button class="run" onclick="saveEditorFile()">💾 Save / Replace</button>
+        </div>
+        <textarea id="editorContent" rows="13" placeholder="Left side se kisi file par Edit dabayein ya naya path likh kar code paste karein..."></textarea>
+      </div>
+    </div>
+  </div>
+
   <div class="row-2">
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <div style="font-weight:700;">Live Logs: <span id="logBotName">-</span></div>
+        <div style="font-weight:700;">📜 Live Logs: <span id="logBotName" style="color:var(--accent)">-</span></div>
         <button onclick="refreshLogs()">Reload Logs</button>
       </div>
       <pre id="logBox">Select a bot to view logs...</pre>
     </div>
     <div class="card">
-      <div style="font-weight:700;">Recent Events</div>
+      <div style="font-weight:700;">⚡ Recent Events</div>
       <div id="eventsBox" style="margin-top:8px;max-height:300px;overflow:auto;"></div>
     </div>
   </div>
@@ -920,16 +1029,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <script>
 let selectedBot = null;
 
-function headers() {
-  return {"Content-Type": "application/json"};
-}
-
 function logoutPanel() {
   window.location.href = "/logout";
 }
 
+function selectBot(name) {
+  selectedBot = name;
+  document.getElementById("logBotName").textContent = name;
+  document.getElementById("fmBotName").textContent = name;
+  refreshLogs();
+  refreshFiles();
+}
+
 async function refreshAll() {
-  const res = await fetch("/api/status", {headers: headers(), cache: "no-store"});
+  const res = await fetch("/api/status", {cache: "no-store"});
   if (res.status === 401) {
     window.location.href = "/";
     return;
@@ -937,8 +1050,12 @@ async function refreshAll() {
   const data = await res.json();
   const m = data.metrics;
   const c = data.cycle;
+
+  const baseLink = document.getElementById("visitPanelLink");
+  baseLink.href = data.public_base_url || window.location.origin;
+
   document.getElementById("cycleInfo").textContent =
-    `Started: ${c.start_str} | Day ${c.current_day} (${c.days_left}d left) | Uptime: ${data.uptime}`;
+    `Started: ${c.start_str} • Day ${c.current_day} (${c.days_left}d left) • Uptime: ${data.uptime}`;
 
   const cpu = m.cpu_pct !== null ? m.cpu_pct.toFixed(1) + "%" : "N/A";
   const ram = m.ram_pct !== null
@@ -948,29 +1065,31 @@ async function refreshAll() {
   const runningCount = data.bots.filter(b => b.running).length;
 
   document.getElementById("kpis").innerHTML = `
-    <div class="card"><div class="kpi-label">CPU Usage</div><div class="kpi-val">${cpu}</div><div class="kpi-sub">Host Container</div></div>
-    <div class="card"><div class="kpi-label">Memory / RAM</div><div class="kpi-val">${m.ram_pct !== null ? m.ram_pct.toFixed(1) + "%" : "N/A"}</div><div class="kpi-sub">${ram}</div></div>
-    <div class="card"><div class="kpi-label">Disk Storage</div><div class="kpi-val">${m.disk_pct.toFixed(1)}%</div><div class="kpi-sub">${disk}</div></div>
-    <div class="card"><div class="kpi-label">Running Bots</div><div class="kpi-val">${runningCount} / ${data.bots.length}</div><div class="kpi-sub">Auto-recovery enabled</div></div>
+    <div class="card" style="margin:0"><div class="kpi-label">CPU Usage</div><div class="kpi-val">${cpu}</div><div class="kpi-sub">Container Load</div></div>
+    <div class="card" style="margin:0"><div class="kpi-label">Memory / RAM</div><div class="kpi-val">${m.ram_pct !== null ? m.ram_pct.toFixed(1) + "%" : "N/A"}</div><div class="kpi-sub">${ram}</div></div>
+    <div class="card" style="margin:0"><div class="kpi-label">Disk Storage</div><div class="kpi-val">${m.disk_pct.toFixed(1)}%</div><div class="kpi-sub">${disk}</div></div>
+    <div class="card" style="margin:0"><div class="kpi-label">Active Bots</div><div class="kpi-val">${runningCount} / ${data.bots.length}</div><div class="kpi-sub">Shared Main Env</div></div>
   `;
 
   const tbody = document.getElementById("botsBody");
   if (!data.bots.length) {
     tbody.innerHTML = `<tr><td colspan="6" style="color:var(--muted)">No bots created yet. Use /newbot in Telegram.</td></tr>`;
   } else {
-    if (!selectedBot) selectedBot = data.bots[0].name;
+    if (!selectedBot || !data.bots.some(b => b.name === selectedBot)) {
+      selectedBot = data.bots[0].name;
+    }
     tbody.innerHTML = data.bots.map(b => `
       <tr>
         <td><b>${b.name}</b></td>
         <td><span class="badge ${b.running ? "on" : "off"}">${b.running ? "RUNNING" : "STOPPED"}</span></td>
         <td><code>${b.entrypoint}</code></td>
-        <td>${b.port || "-"}</td>
-        <td><a href="${b.url}" target="_blank">${b.url}</a></td>
+        <td>${b.file_count} files</td>
+        <td><a class="btn-link btn-visit" href="${b.url}" target="_blank">↗ Visit</a></td>
         <td>
           <button class="run" onclick="botAction('${b.name}','run')">Run</button>
           <button class="stop" onclick="botAction('${b.name}','stop')">Stop</button>
           <button onclick="botAction('${b.name}','restart')">Restart</button>
-          <button onclick="viewBotLogs('${b.name}')">Logs</button>
+          <button onclick="selectBot('${b.name}')">Manage</button>
         </td>
       </tr>
     `).join("");
@@ -982,13 +1101,17 @@ async function refreshAll() {
     </div>`
   ).join("") || `<div style="color:var(--muted)">No events yet.</div>`;
 
-  if (selectedBot) refreshLogs();
+  if (selectedBot) {
+    document.getElementById("logBotName").textContent = selectedBot;
+    document.getElementById("fmBotName").textContent = selectedBot;
+    refreshLogs();
+    refreshFiles();
+  }
 }
 
 async function botAction(name, action) {
   const res = await fetch(`/api/bots/${encodeURIComponent(name)}/${action}`, {
     method: "POST",
-    headers: headers(),
     cache: "no-store"
   });
   const out = await res.json();
@@ -996,25 +1119,113 @@ async function botAction(name, action) {
   refreshAll();
 }
 
-function viewBotLogs(name) {
-  selectedBot = name;
-  refreshLogs();
-}
-
 async function refreshLogs() {
   if (!selectedBot) return;
-  document.getElementById("logBotName").textContent = selectedBot;
-  const res = await fetch(`/api/bots/${encodeURIComponent(selectedBot)}/logs?lines=100`, {
-    headers: headers(),
-    cache: "no-store"
-  });
+  const res = await fetch(`/api/bots/${encodeURIComponent(selectedBot)}/logs?lines=100`, {cache: "no-store"});
   if (!res.ok) return;
   const out = await res.json();
   document.getElementById("logBox").textContent = out.logs || "(empty)";
 }
 
+async function refreshFiles() {
+  if (!selectedBot) return;
+  const res = await fetch(`/api/bots/${encodeURIComponent(selectedBot)}/files`, {cache: "no-store"});
+  if (!res.ok) return;
+  const out = await res.json();
+  const tbody = document.getElementById("filesBody");
+  if (!out.files || !out.files.length) {
+    tbody.innerHTML = `<tr><td colspan="3" style="color:var(--muted)">Folder empty hai.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = out.files.map(f => `
+    <tr>
+      <td><code>${f.type === "dir" ? "📁 " : "📄 "}${f.path}</code></td>
+      <td>${f.size_str}</td>
+      <td>
+        ${f.type === "file" ? `<button onclick="openEditorFile('${encodeURIComponent(f.path)}')">Edit</button>` : ""}
+        <button class="stop" onclick="deleteFileItem('${encodeURIComponent(f.path)}')">Delete</button>
+      </td>
+    </tr>
+  `).join("");
+}
+
+async function openEditorFile(encodedPath) {
+  if (!selectedBot) return;
+  const path = decodeURIComponent(encodedPath);
+  const res = await fetch(`/api/bots/${encodeURIComponent(selectedBot)}/file?path=${encodedPath}`, {cache: "no-store"});
+  const out = await res.json();
+  if (!out.ok) {
+    alert(out.error || "Cannot read file");
+    return;
+  }
+  document.getElementById("editorPath").value = path;
+  document.getElementById("editorContent").value = out.content;
+}
+
+async function saveEditorFile() {
+  if (!selectedBot) return;
+  const path = document.getElementById("editorPath").value.trim();
+  const content = document.getElementById("editorContent").value;
+  if (!path) {
+    alert("File path likhein (e.g. main.py)");
+    return;
+  }
+  const res = await fetch(`/api/bots/${encodeURIComponent(selectedBot)}/file`, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({path, content})
+  });
+  const out = await res.json();
+  alert(out.message || (out.ok ? "Saved" : "Error"));
+  refreshFiles();
+  refreshAll();
+}
+
+async function uploadSelectedFile() {
+  if (!selectedBot) return;
+  const input = document.getElementById("fileUploadInput");
+  if (!input.files || !input.files.length) return;
+  const file = input.files[0];
+  const buf = await file.arrayBuffer();
+  const res = await fetch(`/api/bots/${encodeURIComponent(selectedBot)}/upload?filename=${encodeURIComponent(file.name)}`, {
+    method: "POST",
+    headers: {"Content-Type": "application/octet-stream"},
+    body: buf
+  });
+  const out = await res.json();
+  input.value = "";
+  alert(out.message || (out.ok ? "Uploaded" : "Error"));
+  refreshFiles();
+  refreshAll();
+}
+
+async function deleteFileItem(encodedPath) {
+  if (!selectedBot) return;
+  const path = decodeURIComponent(encodedPath);
+  if (!confirm(`Delete '${path}' from ${selectedBot}?`)) return;
+  const res = await fetch(`/api/bots/${encodeURIComponent(selectedBot)}/delete-file`, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({path})
+  });
+  const out = await res.json();
+  alert(out.message || (out.ok ? "Deleted" : "Error"));
+  refreshFiles();
+  refreshAll();
+}
+
+async function wipeSelectedBot() {
+  if (!selectedBot) return;
+  if (!confirm(`⚠️ '${selectedBot}' ke andar ki SAARI files delete karein?`)) return;
+  const res = await fetch(`/api/bots/${encodeURIComponent(selectedBot)}/wipe`, {method: "POST"});
+  const out = await res.json();
+  alert(out.message || "Wiped");
+  refreshFiles();
+  refreshAll();
+}
+
 refreshAll();
-setInterval(refreshAll, 10000);
+setInterval(refreshAll, 15000);
 </script>
 </body>
 </html>
@@ -1058,6 +1269,13 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         logger.debug("Web: " + format, *args)
 
+    def _read_json_body(self) -> dict:
+        content_len = int(self.headers.get("Content-Length", "0") or "0")
+        if content_len <= 0:
+            return {}
+        raw = self.rfile.read(min(content_len, MAX_EDIT_BYTES + 4096)).decode("utf-8", errors="replace")
+        return json.loads(raw)
+
     def _send_json(self, code: int, payload: dict):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(code)
@@ -1083,10 +1301,7 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
         self.send_header("Pragma", "no-cache")
         self.send_header("Content-Length", str(len(body)))
         if clear_cookie:
-            self.send_header(
-                "Set-Cookie",
-                "panel_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
-            )
+            self.send_header("Set-Cookie", "panel_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
         elif set_token and _token_matches(set_token):
             self.send_header(
                 "Set-Cookie",
@@ -1107,10 +1322,7 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         self.send_header("Pragma", "no-cache")
         if clear_cookie:
-            self.send_header(
-                "Set-Cookie",
-                "panel_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
-            )
+            self.send_header("Set-Cookie", "panel_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
         elif set_token and _token_matches(set_token):
             self.send_header(
                 "Set-Cookie",
@@ -1206,7 +1418,6 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
         path = unquote(parsed.path)
         qs = parsed.query
 
-        # Proxy routes for child bots: /proxy/<bot_name> or /proxy/<bot_name>/...
         if path == "/proxy" or path.startswith("/proxy/"):
             rest = path[len("/proxy") :].lstrip("/")
             if not rest:
@@ -1255,12 +1466,40 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "bot": bname, "logs": read_log_tail(bname, lines)})
             return
 
+        m_files = re.fullmatch(r"/api/bots/([A-Za-z0-9_-]{1,32})/files", path)
+        if m_files:
+            bname = m_files.group(1)
+            if not get_bot(bname):
+                self._send_json(404, {"ok": False, "error": "Bot not found"})
+                return
+            self._send_json(200, {"ok": True, "files": list_project_files(bname)})
+            return
+
+        m_file = re.fullmatch(r"/api/bots/([A-Za-z0-9_-]{1,32})/file", path)
+        if m_file:
+            bname = m_file.group(1)
+            rel_path = (q_map.get("path") or [""])[0]
+            try:
+                fpath = project_file(bname, rel_path)
+                if not fpath.is_file():
+                    self._send_json(404, {"ok": False, "error": "File not found"})
+                    return
+                if fpath.stat().st_size > MAX_EDIT_BYTES:
+                    self._send_json(400, {"ok": False, "error": "File too large to edit in browser (>512 KB)"})
+                    return
+                content = fpath.read_text(encoding="utf-8", errors="replace")
+                self._send_json(200, {"ok": True, "path": rel_path, "content": content})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
         self._send_json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self):
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
         qs = parsed.query
+        q_map = parse_qs(qs, keep_blank_values=False)
 
         if path == "/proxy" or path.startswith("/proxy/"):
             rest = path[len("/proxy") :].lstrip("/")
@@ -1301,6 +1540,89 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
                 else:
                     ok, msg = run_coro_sync(restart_bot_action(bname), timeout=180.0)
                 self._send_json(200, {"ok": ok, "message": msg})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "message": str(exc)})
+            return
+
+        m_save_file = re.fullmatch(r"/api/bots/([A-Za-z0-9_-]{1,32})/file", path)
+        if m_save_file:
+            bname = m_save_file.group(1)
+            if not get_bot(bname):
+                self._send_json(404, {"ok": False, "message": "Bot not found"})
+                return
+            try:
+                payload = self._read_json_body()
+                rel_path = str(payload.get("path", "")).strip()
+                content = str(payload.get("content", ""))
+                fpath = project_file(bname, rel_path)
+                fpath.parent.mkdir(parents=True, exist_ok=True)
+                fpath.write_text(content, encoding="utf-8")
+                if fpath.name == ".env":
+                    os.chmod(fpath, 0o600)
+                event(bname, f"saved/replaced file {rel_path}")
+                self._send_json(200, {"ok": True, "message": f"✅ Saved & replaced: {rel_path}"})
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "message": str(exc)})
+            return
+
+        m_upload = re.fullmatch(r"/api/bots/([A-Za-z0-9_-]{1,32})/upload", path)
+        if m_upload:
+            bname = m_upload.group(1)
+            if not get_bot(bname):
+                self._send_json(404, {"ok": False, "message": "Bot not found"})
+                return
+            filename = Path((q_map.get("filename") or ["upload.bin"])[0]).name
+            content_len = int(self.headers.get("Content-Length", "0") or "0")
+            if content_len <= 0 or content_len > MAX_UPLOAD:
+                self._send_json(400, {"ok": False, "message": "Invalid or oversized file (>20 MB)."})
+                return
+            raw_bytes = self.rfile.read(content_len)
+            try:
+                directory = bot_dir(bname)
+                directory.mkdir(parents=True, exist_ok=True)
+                if filename.lower().endswith(".zip"):
+                    tmp = DATA_DIR / f"webup_{int(time.time())}_{filename}"
+                    try:
+                        tmp.write_bytes(raw_bytes)
+                        count, _ = safe_extract_zip(tmp, directory)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                    event(bname, f"extracted zip ({count} entries)")
+                    self._send_json(200, {"ok": True, "message": f"✅ ZIP extracted ({count} entries)"})
+                else:
+                    dest = project_file(bname, filename)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(raw_bytes)
+                    if filename == ".env":
+                        os.chmod(dest, 0o600)
+                    event(bname, f"uploaded/replaced {filename}")
+                    self._send_json(200, {"ok": True, "message": f"✅ Replaced/Saved: {filename}"})
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "message": str(exc)})
+            return
+
+        m_del_file = re.fullmatch(r"/api/bots/([A-Za-z0-9_-]{1,32})/delete-file", path)
+        if m_del_file:
+            bname = m_del_file.group(1)
+            try:
+                payload = self._read_json_body()
+                rel_path = str(payload.get("path", "")).strip()
+                ok, msg = delete_project_item(bname, rel_path)
+                self._send_json(200, {"ok": ok, "message": msg.replace("`", "")})
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "message": str(exc)})
+            return
+
+        m_wipe = re.fullmatch(r"/api/bots/([A-Za-z0-9_-]{1,32})/wipe", path)
+        if m_wipe:
+            bname = m_wipe.group(1)
+            if not get_bot(bname):
+                self._send_json(404, {"ok": False, "message": "Bot not found"})
+                return
+            try:
+                run_coro_sync(stop_process(bname, preserve_desired=False), timeout=30.0)
+                removed = wipe_project_contents(bname)
+                self._send_json(200, {"ok": True, "message": f"🧹 Wiped {removed} items from {bname}"})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "message": str(exc)})
             return
@@ -1380,7 +1702,6 @@ async def background_monitor(app: Application):
 
 
 def _add_dir_to_zip(zf: zipfile.ZipFile, source_dir: Path, arc_prefix: str) -> tuple[int, int]:
-    """Recursively adds a directory to ZipFile while skipping virtualenvs & cache dirs."""
     file_count = 0
     raw_bytes = 0
     if not source_dir.exists():
@@ -1405,7 +1726,6 @@ def _add_dir_to_zip(zf: zipfile.ZipFile, source_dir: Path, arc_prefix: str) -> t
 
 
 def _snapshot_manager_db(dest_path: Path) -> bool:
-    """Creates a consistent SQLite backup of manager.sqlite3."""
     if not DB_PATH.exists():
         return False
     try:
@@ -1422,10 +1742,6 @@ def _snapshot_manager_db(dest_path: Path) -> bool:
 
 
 def build_export_archives(target_bot: str | None = None) -> tuple[Path, list[tuple[Path, str]]]:
-    """
-    Creates backup ZIP archive(s) inside a temporary directory.
-    Returns (temp_dir_path, [(zip_path, caption), ...]).
-    """
     temp_dir = Path(tempfile.mkdtemp(prefix="alldata_export_"))
     ts_tag = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
     archives: list[tuple[Path, str]] = []
@@ -1499,7 +1815,7 @@ def build_export_archives(target_bot: str | None = None) -> tuple[Path, list[tup
     for bfolder in bot_folders:
         bzip = temp_dir / f"{bfolder.name}_{ts_tag}.zip"
         with zipfile.ZipFile(bzip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            fc, rb = _add_dir_to_zip(zf, bfolder, f"projects/{bfolder.name}")
+            fc, _ = _add_dir_to_zip(zf, bfolder, f"projects/{bfolder.name}")
         archives.append(
             (
                 bzip,
@@ -1568,7 +1884,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     welcome_text = (
         "🚀 **Welcome to Advanced Bot Hosting Manager!**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "Apne Python bots ko upload, run, monitor aur manage karein Telegram aur Web Panel dono se.\n\n"
+        "Apne Python bots ko upload, replace, run, monitor aur manage karein Telegram aur Web Panel dono se.\n\n"
         f"🤖 **Active Bots:** `{active}` / `{len(rows)}`\n"
         f"🌐 **Web Panel:** `{PUBLIC_BASE_URL}`\n"
         f"📅 **Started On:** `{c['start_str']}`\n"
@@ -1586,24 +1902,123 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "━━━━━━━━━━━━━━━━━━━━\n"
         "**📦 Project & Upload Commands:**\n"
         "• `/newbot <name>` — Naya project banaye & upload target set kare\n"
-        "• `/upload <name>` — Existing project select kare\n"
+        "• `/upload <name>` — Existing project select kare (files overwrite/replace hoti hain)\n"
         "• File bhejein: `.zip`, `.py`, `requirements.txt`, `.env`\n"
         "• `/entrypoint <name> <file.py>` — Startup file set kare\n"
-        "• `/alldata [name]` — Sabhi bots (ya kisi ek bot) ka saara data ZIP mein bheje\n"
-        "• `/delete <name>` — Project aur logs permanently delete kare\n"
-        "• `/clean` — Sabhi bots stop karke projects, logs aur DB reset kare\n\n"
+        "• `/alldata [name]` — Sabhi bots (ya kisi ek bot) ka saara data ZIP mein bheje\n\n"
+        "**🗂️ Terminal File Manager (Replace / Delete / Wipe):**\n"
+        "• `/ls <name>` — Bot folder ki saari files aur size dekhein\n"
+        "• `/rm <name> <file_path>` — Kisi bhi specific file ya folder ko delete kare\n"
+        "• `/wipe <name>` — Bot ke andar ki saari files saaf kare (fresh upload/replace ke liye)\n"
+        "• `/sh <name> <cmd>` — Bot directory mein seedha terminal command chalaye\n"
+        "• `/delete <name>` — Poora project aur logs permanently delete kare\n"
+        "• `/clean` — Sabhi bots stop karke saare projects, logs aur DB reset kare\n\n"
         "**▶️ Process Control & URLs:**\n"
-        "• `/run <name>` — Start kare (`BOT_PORT` & `BOT_URL` = `/proxy/<name>`)\n"
+        "• `/run <name>` — Start kare (`BOT_PORT` & `BOT_URL` = `/proxy/<name>/`)\n"
         "• `/stop <name>` — Bot stop kare\n"
         "• `/restart <name>` — Bot restart kare\n"
         "• `/logs <name> [lines]` — Live/recent logs dekhein (default 80)\n\n"
         "**📊 System, Memory & Expiry Tracker:**\n"
-        "• `/list` — Sabhi projects ki list aur status\n"
+        "• `/list` — Sabhi projects ki list aur visit URLs\n"
         "• `/status` ya `/metrics` — CPU, RAM, Disk, Uptime & Cycle info\n"
-        "• `/resetcycle` — Start date aaj se reset kare (25th & 29th day alert ke liye)\n\n"
-        "💡 *Tip:* Jab RAM `{:.0f}%` se upar jayegi to automatic alert aayega, aur start date ke **25th** aur **29th** din Railway expiry yaad dilaya jayega."
-    ).format(MEM_ALERT_PERCENT)
+        "• `/resetcycle` — Start date aaj se reset kare"
+    )
     await reply(update, help_text, reply_markup=main_menu_keyboard())
+
+
+async def ls_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+    if not context.args:
+        await reply(update, "Usage: `/ls <bot_name>`")
+        return
+    name = context.args[0]
+    if not valid_name(name) or not get_bot(name):
+        await reply(update, "Project not found.")
+        return
+    items = list_project_files(name)
+    if not items:
+        await reply(update, f"📭 `{name}` folder bilkul khali hai.")
+        return
+    lines = [f"🗂️ **Files in `{name}`** ({len(items)} items)", "━━━━━━━━━━━━━━━━━━━━"]
+    for it in items[:80]:
+        icon = "📁" if it["type"] == "dir" else "📄"
+        sz = f" (`{it['size_str']}`)" if it["type"] == "file" else "/"
+        lines.append(f"{icon} `{it['path']}`{sz}")
+    if len(items) > 80:
+        lines.append(f"... +{len(items) - 80} more items")
+    lines.append(f"\n💡 Delete: `/rm {name} <path>` • Wipe all: `/wipe {name}`")
+    await reply(update, "\n".join(lines))
+
+
+async def rm_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+    if len(context.args) < 2:
+        await reply(update, "Usage: `/rm <bot_name> <file_or_folder_path>`")
+        return
+    name = context.args[0]
+    rel_path = " ".join(context.args[1:])
+    if not valid_name(name) or not get_bot(name):
+        await reply(update, "Project not found.")
+        return
+    try:
+        _, msg = delete_project_item(name, rel_path)
+        await reply(update, msg)
+    except ValueError as exc:
+        await reply(update, f"❌ {exc}", parse_mode=None)
+
+
+async def wipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+    if not context.args:
+        await reply(update, "Usage: `/wipe <bot_name>`")
+        return
+    name = context.args[0]
+    if not valid_name(name) or not get_bot(name):
+        await reply(update, "Project not found.")
+        return
+    await stop_process(name, preserve_desired=False)
+    removed = wipe_project_contents(name)
+    upload_target[ADMIN_ID] = name
+    await reply(
+        update,
+        f"🧹 `{name}` ke folder se `{removed}` items delete kar diye gaye.\n"
+        f"📤 Upload target `{name}` par set hai — ab nayi `.py`, `.zip` ya `requirements.txt` bhejein!",
+    )
+
+
+async def sh_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+    if len(context.args) < 2:
+        await reply(update, "Usage: `/sh <bot_name> <terminal_command>`\nExample: `/sh mybot ls -la`")
+        return
+    name = context.args[0]
+    cmd = " ".join(context.args[1:])
+    if not valid_name(name) or not get_bot(name):
+        await reply(update, "Project not found.")
+        return
+    directory = bot_dir(name)
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(directory),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        text = out.decode("utf-8", errors="replace").strip() or "(no output)"
+        if len(text) > 3400:
+            text = text[-3400:]
+        event(name, f"ran shell: {cmd[:120]}")
+        await reply(update, f"$ {cmd}\n[exit {proc.returncode}]\n\n{text}", parse_mode=None)
+    except asyncio.TimeoutError:
+        await reply(update, "⏱️ Command timed out (30s limit).")
+    except Exception as exc:
+        await reply(update, f"❌ Error: {exc}", parse_mode=None)
 
 
 async def newbot_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1650,7 +2065,8 @@ async def upload_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     upload_target[ADMIN_ID] = name
     await reply(
         update,
-        f"📤 `{name}` ke liye files bhejein. Allowed: `.zip`, `.py`, `requirements.txt`, `.env`.",
+        f"📤 `{name}` selected hai. Ab jo bhi `.zip`, `.py`, `requirements.txt` ya `.env` bhejoge woh purani same-name file ko **replace** kar degi.\n"
+        f"💡 Saari purani files pehle hatani ho toh `/wipe {name}` chalayein.",
     )
 
 
@@ -1715,16 +2131,18 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             count, size = safe_extract_zip(temp, directory)
             await reply(
                 update,
-                f"✅ `{name}` mein ZIP extract ho gayi. Entries: `{count}`; size: `{size // 1024} KB`.",
+                f"✅ `{name}` mein ZIP extract/replace ho gayi. Entries: `{count}`; size: `{size // 1024} KB`.",
             )
         else:
             dest = directory / filename
+            existed = dest.exists()
             shutil.copy2(temp, dest)
             if filename == ".env":
                 os.chmod(dest, 0o600)
-                await reply(update, "🔐 `.env` save ho gayi (security ke liye contents hide hain).")
+                await reply(update, "🔐 `.env` save/replace ho gayi (security ke liye contents hide hain).")
             else:
-                await reply(update, f"💾 `{filename}` ko `{name}` mein save kar diya.")
+                verb = "replace" if existed else "save"
+                await reply(update, f"💾 `{filename}` ko `{name}` mein {verb} kar diya.")
     except (ValueError, zipfile.BadZipFile) as exc:
         await reply(update, f"❌ Upload rejected: {exc}")
     except Exception as exc:
@@ -1744,7 +2162,7 @@ async def run_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_bot(name):
         await reply(update, "Project not found.")
         return
-    ok, message = await start_bot_action(name)
+    _, message = await start_bot_action(name)
     await reply(update, message, parse_mode=None)
 
 
@@ -1832,7 +2250,7 @@ def build_bots_list_text() -> str:
         lines.append(
             f"{'🟢' if running else '⚪'} `{bname}` — "
             f"**{'RUNNING' if running else 'STOPPED'}** ({desired}) • `{row['entrypoint']}`\n"
-            f"   🌐 `{child_bot_url(bname)}`"
+            f"   🌐 {child_bot_url(bname)}"
         )
     return "\n".join(lines)
 
@@ -1963,12 +2381,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         txt = (
             "📖 **Quick Commands**\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "• `/newbot <name>` — Create project\n"
-            "• `/upload <name>` — Select target project\n"
+            "• `/newbot <name>` • `/upload <name>`\n"
+            "• `/ls <name>` • `/rm <name> <path>` • `/wipe <name>` • `/sh <name> <cmd>`\n"
             "• `/run <name>` • `/stop <name>` • `/restart <name>`\n"
             "• `/logs <name> [lines]` • `/entrypoint <name> <file.py>`\n"
-            "• `/alldata [name]` — Export all bots data ZIP\n"
-            "• `/status` • `/metrics` • `/list` • `/clean` • `/delete <name>`"
+            "• `/alldata [name]` • `/status` • `/list` • `/clean` • `/delete <name>`"
         )
         await query.edit_message_text(
             txt, reply_markup=main_menu_keyboard(), parse_mode="Markdown"
@@ -2044,6 +2461,10 @@ def main():
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("newbot", newbot_command))
     app.add_handler(CommandHandler("upload", upload_command))
+    app.add_handler(CommandHandler("ls", ls_command))
+    app.add_handler(CommandHandler("rm", rm_command))
+    app.add_handler(CommandHandler("wipe", wipe_command))
+    app.add_handler(CommandHandler("sh", sh_command))
     app.add_handler(CommandHandler("run", run_command))
     app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CommandHandler("restart", restart_command))
