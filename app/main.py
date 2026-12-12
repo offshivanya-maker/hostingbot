@@ -97,6 +97,7 @@ watchers: dict[str, asyncio.Task] = {}
 restart_counts: dict[str, int] = {}
 stopping: set[str] = set()
 upload_target: dict[int, str] = {}
+restore_mode: set[int] = set()
 monitor_task: asyncio.Task | None = None
 web_server: ThreadingHTTPServer | None = None
 MAIN_LOOP: asyncio.AbstractEventLoop | None = None
@@ -347,12 +348,15 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🤖 My Bots", callback_data="menu:list"),
         ],
         [
-            InlineKeyboardButton("📅 Start Date & Expiry", callback_data="menu:cycle"),
             InlineKeyboardButton("📦 Export All Data", callback_data="action:alldata"),
+            InlineKeyboardButton("📥 Restore DB / ZIP", callback_data="action:restore_prompt"),
+        ],
+        [
+            InlineKeyboardButton("📅 Start Date & Expiry", callback_data="menu:cycle"),
+            InlineKeyboardButton("🔄 Reset Cycle Date", callback_data="action:reset_cycle"),
         ],
         [
             InlineKeyboardButton("📖 Help & Commands", callback_data="menu:help"),
-            InlineKeyboardButton("🔄 Reset Cycle Date", callback_data="action:reset_cycle"),
         ],
     ]
     if PUBLIC_BASE_URL.startswith(("http://", "https://")) and ".railway.internal" not in PUBLIC_BASE_URL:
@@ -947,6 +951,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="sub" id="cycleInfo">Loading...</div>
     </div>
     <div>
+      <input type="file" id="restoreUploadInput" accept=".sqlite3,.sqlite,.db,.zip" style="display:none" onchange="uploadRestoreFile()">
+      <button class="run" onclick="document.getElementById('restoreUploadInput').click()">📥 Restore DB / ZIP</button>
       <a id="visitPanelLink" class="btn-link btn-visit" href="#" target="_blank">🌐 Visit Base URL</a>
       <button onclick="refreshAll()">🔄 Refresh</button>
       <button onclick="logoutPanel()">🚪 Lock</button>
@@ -1073,7 +1079,7 @@ async function refreshAll() {
 
   const tbody = document.getElementById("botsBody");
   if (!data.bots.length) {
-    tbody.innerHTML = `<tr><td colspan="6" style="color:var(--muted)">No bots created yet. Use /newbot in Telegram.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" style="color:var(--muted)">No bots created yet. Use /newbot or /restore in Telegram.</td></tr>`;
   } else {
     if (!selectedBot || !data.bots.some(b => b.name === selectedBot)) {
       selectedBot = data.bots[0].name;
@@ -1221,6 +1227,26 @@ async function wipeSelectedBot() {
   const out = await res.json();
   alert(out.message || "Wiped");
   refreshFiles();
+  refreshAll();
+}
+
+async function uploadRestoreFile() {
+  const input = document.getElementById("restoreUploadInput");
+  if (!input.files || !input.files.length) return;
+  const file = input.files[0];
+  if (!confirm(`Restore '${file.name}'? Purana manager.sqlite3 replace hoga aur active bots wahin se start honge.`)) {
+    input.value = "";
+    return;
+  }
+  const buf = await file.arrayBuffer();
+  const res = await fetch(`/api/restore?filename=${encodeURIComponent(file.name)}`, {
+    method: "POST",
+    headers: {"Content-Type": "application/octet-stream"},
+    body: buf
+  });
+  const out = await res.json();
+  input.value = "";
+  alert(out.message || (out.ok ? "Restored" : "Restore failed"));
   refreshAll();
 }
 
@@ -1526,6 +1552,27 @@ class ManagerWebHandler(BaseHTTPRequestHandler):
 
         if not _web_authorized(self.headers, ""):
             self._send_json(401, {"ok": False, "error": "Unauthorized"})
+            return
+
+        if path == "/api/restore":
+            filename = Path((q_map.get("filename") or ["manager.sqlite3"])[0]).name
+            content_len = int(self.headers.get("Content-Length", "0") or "0")
+            if content_len <= 0 or content_len > MAX_UPLOAD:
+                self._send_json(400, {"ok": False, "message": "Invalid or oversized file (>20 MB)."})
+                return
+            raw_bytes = self.rfile.read(content_len)
+            temp_restore = DATA_DIR / f"webrestore_{int(time.time())}_{filename}"
+            try:
+                temp_restore.write_bytes(raw_bytes)
+                msg = run_coro_sync(
+                    apply_restore_archive(MAIN_APP, temp_restore, filename),
+                    timeout=180.0,
+                )
+                self._send_json(200, {"ok": True, "message": msg.replace("`", "").replace("*", "")})
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "message": str(exc)})
+            finally:
+                temp_restore.unlink(missing_ok=True)
             return
 
         m_act = re.fullmatch(r"/api/bots/([A-Za-z0-9_-]{1,32})/(run|stop|restart)", path)
@@ -1863,6 +1910,135 @@ async def send_all_data_export(chat_id: int, app: Application, target_bot: str |
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+async def apply_restore_archive(app: Application, temp_path: Path, filename: str) -> str:
+    suffix = Path(filename).suffix.lower()
+    if suffix not in (".sqlite3", ".sqlite", ".db", ".zip"):
+        raise ValueError("Sirf manager.sqlite3 (.sqlite3/.db) ya backup .zip file hi restore ho sakti hai.")
+
+    # Stop all running child processes safely before replacing DB/files
+    for bname in list(processes.keys()):
+        await stop_process(bname, preserve_desired=True)
+    child_ports.clear()
+    restart_counts.clear()
+
+    if suffix in (".sqlite3", ".sqlite", ".db"):
+        with sqlite3.connect(temp_path) as check_conn:
+            tables = {
+                r[0]
+                for r in check_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "bots" not in tables:
+                raise ValueError("Invalid database: is file mein 'bots' table nahi mili.")
+        for ext in ("-wal", "-shm"):
+            Path(str(DB_PATH) + ext).unlink(missing_ok=True)
+        shutil.copy2(temp_path, DB_PATH)
+        init_db()
+        header_msg = "✅ `manager.sqlite3` successfully upload & replace ho gayi!"
+    else:
+        with tempfile.TemporaryDirectory(prefix="restore_stage_") as stage_str:
+            stage_dir = Path(stage_str)
+            count, _ = safe_extract_zip(temp_path, stage_dir)
+            staged_db = stage_dir / "manager.sqlite3"
+            if staged_db.is_file():
+                with sqlite3.connect(staged_db) as check_conn:
+                    tables = {
+                        r[0]
+                        for r in check_conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                    if "bots" not in tables:
+                        raise ValueError("Backup ZIP ke andar manager.sqlite3 valid nahi hai.")
+                for ext in ("-wal", "-shm"):
+                    Path(str(DB_PATH) + ext).unlink(missing_ok=True)
+                shutil.copy2(staged_db, DB_PATH)
+
+            staged_projects = stage_dir / "projects"
+            if staged_projects.is_dir():
+                for proj in staged_projects.iterdir():
+                    if proj.is_dir() and valid_name(proj.name):
+                        dest_proj = bot_dir(proj.name)
+                        shutil.rmtree(dest_proj, ignore_errors=True)
+                        shutil.copytree(proj, dest_proj)
+
+            staged_logs = stage_dir / "logs"
+            if staged_logs.is_dir():
+                for lf in staged_logs.iterdir():
+                    if lf.is_file() and lf.suffix == ".log":
+                        shutil.copy2(lf, LOG_DIR / lf.name)
+
+            if not staged_db.is_file() and not staged_projects.is_dir():
+                raise ValueError(
+                    "Is ZIP mein `manager.sqlite3` ya `projects/` folder nahi mila. "
+                    "Kisi ek bot ki ZIP upload karni ho toh `/upload <bot_name>` use karein."
+                )
+        init_db()
+        header_msg = f"✅ Full Backup (`{count}` entries) successfully restore ho gaya!"
+
+    # Resume every bot from the exact state saved in manager.sqlite3 (desired_state == 1)
+    rows = all_bots()
+    started_bots = []
+    missing_code_bots = []
+    failed_bots = []
+
+    for row in rows:
+        bname = row["name"]
+        if row["desired_state"] == 1:
+            script_path = bot_dir(bname) / row["entrypoint"]
+            if not script_path.is_file():
+                missing_code_bots.append(f"{bname} ({row['entrypoint']})")
+                continue
+            ok, err = await launch_process(app, bname, announce=False)
+            if ok:
+                started_bots.append(bname)
+            else:
+                failed_bots.append(f"{bname}: {err[:120]}")
+
+    summary = [
+        header_msg,
+        f"📋 **Total Restored Bots:** `{len(rows)}`",
+    ]
+    if started_bots:
+        summary.append(f"🟢 **Resumed & Running:** `{', '.join(started_bots)}`")
+    if missing_code_bots:
+        summary.append(
+            f"⚠️ **Code Missing (Upload needed):** `{', '.join(missing_code_bots)}`\n"
+            f"   👉 In bots ko `/upload <name>` se `.py`/`.zip` bhej kar `/run <name>` chalayein."
+        )
+    if failed_bots:
+        summary.append("❌ **Start Failed:**\n" + "\n".join(f"   • {x}" for x in failed_bots))
+    if not started_bots and not missing_code_bots and not failed_bots:
+        summary.append("⚪ Sabhi bots pehle se stopped state mein the (`desired_state=0`).")
+
+    return "\n".join(summary)
+
+
+async def restore_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+    restore_mode.add(ADMIN_ID)
+    upload_target.pop(ADMIN_ID, None)
+    await reply(
+        update,
+        "📥 **Restore Mode Active!**\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "Ab apni purani **`manager.sqlite3`** file ya **`/alldata` wali backup `.zip`** file bhejein.\n\n"
+        "• Purana DB/projects replace ho jayenge\n"
+        "• Jo bots pehle chal rahe the (`desired_state=1`), woh wahin se automatically wapas **ON** ho jayenge\n"
+        "• Cancel karne ke liye `/cancel` bhejein.",
+    )
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update):
+        return
+    restore_mode.discard(ADMIN_ID)
+    upload_target.pop(ADMIN_ID, None)
+    await reply(update, "✅ Current upload / restore mode cancel kar diya gaya.")
+
+
 async def alldata_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await admin_only(update):
         return
@@ -1905,7 +2081,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/upload <name>` — Existing project select kare (files overwrite/replace hoti hain)\n"
         "• File bhejein: `.zip`, `.py`, `requirements.txt`, `.env`\n"
         "• `/entrypoint <name> <file.py>` — Startup file set kare\n"
-        "• `/alldata [name]` — Sabhi bots (ya kisi ek bot) ka saara data ZIP mein bheje\n\n"
+        "• `/alldata [name]` — Sabhi bots (ya kisi ek bot) ka saara data ZIP mein bheje\n"
+        "• `/restore` — Purani `manager.sqlite3` ya backup `.zip` upload karke wahin se bots resume kare\n"
+        "• `/cancel` — Active upload/restore mode cancel kare\n\n"
         "**🗂️ Terminal File Manager (Replace / Delete / Wipe):**\n"
         "• `/ls <name>` — Bot folder ki saari files aur size dekhein\n"
         "• `/rm <name> <file_path>` — Kisi bhi specific file ya folder ko delete kare\n"
@@ -2043,6 +2221,7 @@ async def newbot_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             """,
             (name, now, now),
         )
+    restore_mode.discard(ADMIN_ID)
     upload_target[ADMIN_ID] = name
     await reply(
         update,
@@ -2062,6 +2241,7 @@ async def upload_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_bot(name):
         await reply(update, "Project not found. Pehle `/newbot <name>` se banayein.")
         return
+    restore_mode.discard(ADMIN_ID)
     upload_target[ADMIN_ID] = name
     await reply(
         update,
@@ -2073,6 +2253,7 @@ async def upload_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def safe_extract_zip(archive: Path, destination: Path):
     total = 0
     count = 0
+    dest_resolved = destination.resolve()
     with zipfile.ZipFile(archive) as zf:
         for info in zf.infolist():
             count += 1
@@ -2090,9 +2271,9 @@ def safe_extract_zip(archive: Path, destination: Path):
             total += info.file_size
             if total > MAX_ZIP_TOTAL:
                 raise ValueError("Uncompressed ZIP size exceeds 120 MB.")
-            target = (destination / Path(*p.parts)).resolve()
-            if destination.resolve() not in target.parents:
-                raise ValueError("ZIP entry escapes project directory.")
+            target = (dest_resolved / Path(*p.parts)).resolve()
+            if dest_resolved not in target.parents:
+                raise ValueError("ZIP entry escapes target directory.")
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as src, target.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
@@ -2105,12 +2286,40 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.effective_message.document
     if not doc:
         return
+
+    raw_doc_name = Path(doc.file_name or "upload.bin").name
+    raw_doc_suffix = Path(raw_doc_name).suffix.lower()
+
+    # Handle /restore mode or direct upload of manager.sqlite3 / .db backup
+    if ADMIN_ID in restore_mode or raw_doc_suffix in (".sqlite3", ".sqlite", ".db"):
+        restore_mode.discard(ADMIN_ID)
+        if doc.file_size and doc.file_size > MAX_UPLOAD:
+            await reply(update, "❌ File bohot badi hai. Maximum upload limit 20 MB hai.")
+            return
+        temp_restore = DATA_DIR / f"restore_{ADMIN_ID}_{int(time.time())}_{raw_doc_name}"
+        try:
+            tg_file = await doc.get_file()
+            await tg_file.download_to_drive(custom_path=str(temp_restore))
+            result_msg = await apply_restore_archive(context.application, temp_restore, raw_doc_name)
+            await reply(update, result_msg)
+        except (ValueError, zipfile.BadZipFile, sqlite3.Error) as exc:
+            await reply(update, f"❌ Restore rejected: {exc}", parse_mode=None)
+        except Exception as exc:
+            logger.exception("Restore failed")
+            await reply(update, f"❌ Restore failed: {exc}", parse_mode=None)
+        finally:
+            temp_restore.unlink(missing_ok=True)
+        return
+
     name = upload_target.get(ADMIN_ID)
     if not name or not get_bot(name):
-        await reply(update, "Pehle `/newbot <name>` ya `/upload <name>` use karein.")
+        await reply(
+            update,
+            "Pehle `/newbot <name>` ya `/upload <name>` use karein (ya purana data wapas laane ke liye `/restore` bhejein).",
+        )
         return
-    filename = Path(doc.file_name or "upload.bin").name
-    suffix = Path(filename).suffix.lower()
+    filename = raw_doc_name
+    suffix = raw_doc_suffix
     if filename != ".env" and suffix not in (".zip", ".py", ".txt"):
         await reply(update, "Sirf `.zip`, `.py`, `requirements.txt` aur `.env` allowed hain.")
         return
@@ -2240,7 +2449,7 @@ async def entrypoint_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 def build_bots_list_text() -> str:
     rows = all_bots()
     if not rows:
-        return "📭 Abhi koi project save nahi hai. `/newbot <name>` se banayein."
+        return "📭 Abhi koi project save nahi hai. `/newbot <name>` ya `/restore` se banayein."
     lines = ["🤖 **All Projects**", "━━━━━━━━━━━━━━━━━━━━"]
     for row in rows:
         bname = row["name"]
@@ -2307,6 +2516,7 @@ async def clean_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     restart_counts.clear()
     child_ports.clear()
     upload_target.pop(ADMIN_ID, None)
+    restore_mode.discard(ADMIN_ID)
 
     await reply(
         update,
@@ -2381,7 +2591,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         txt = (
             "📖 **Quick Commands**\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "• `/newbot <name>` • `/upload <name>`\n"
+            "• `/newbot <name>` • `/upload <name>` • `/restore`\n"
             "• `/ls <name>` • `/rm <name> <path>` • `/wipe <name>` • `/sh <name> <cmd>`\n"
             "• `/run <name>` • `/stop <name>` • `/restart <name>`\n"
             "• `/logs <name> [lines]` • `/entrypoint <name> <file.py>`\n"
@@ -2392,6 +2602,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     elif data == "action:alldata":
         await send_all_data_export(chat.id, context.application, None)
+    elif data == "action:restore_prompt":
+        restore_mode.add(ADMIN_ID)
+        upload_target.pop(ADMIN_ID, None)
+        await query.message.reply_text(
+            "📥 **Restore Mode Active!**\n"
+            "Ab apni purani `manager.sqlite3` ya `/alldata` backup `.zip` file bhejein — "
+            "sabhi bots wahin se resume ho jayenge.",
+            parse_mode="Markdown",
+        )
     elif data == "action:reset_cycle":
         now = int(time.time())
         set_meta("cycle_start_ts", str(now))
@@ -2471,6 +2690,8 @@ def main():
     app.add_handler(CommandHandler("logs", logs_command))
     app.add_handler(CommandHandler("entrypoint", entrypoint_command))
     app.add_handler(CommandHandler("alldata", alldata_command))
+    app.add_handler(CommandHandler("restore", restore_command))
+    app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("list", list_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("metrics", status_command))
